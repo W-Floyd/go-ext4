@@ -97,16 +97,24 @@ func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
 	pBlockOffset := offset % blockSize
 
 	inodeIblock := en.inode.Data().IBlock[:]
-	pBlockNumber, err := en.parseHeader(inodeIblock, lBlockNumber, false)
+	pBlockNumber, hole, err := en.parseHeader(inodeIblock, lBlockNumber, false)
 	log.PanicIf(err)
+
+	// If the inode's data stops mid-block, take just that amount.
+	dataLength := uint64(math.Min(float64(en.inode.Size()-offset), float64(blockSize-pBlockOffset)))
+
+	// A sparse file leaves some logical blocks unmapped by any extent; those
+	// blocks read as zeros. The upstream code assumed a mapping always exists and
+	// nil-dereferenced (or underflowed) on such a hole, which is why fragmented
+	// files like the modem's segment dumps failed.
+	if hole {
+		return make([]byte, dataLength), nil
+	}
 
 	// We'll return whichever data we got between the offset and the end of
 	// that immediate physical block.
 	rawPBlockData, err := sb.ReadPhysicalBlock(pBlockNumber, blockSize)
 	log.PanicIf(err)
-
-	// If the inode's data stops mid-block, take just that amount.
-	dataLength := uint64(math.Min(float64(en.inode.Size()-offset), float64(blockSize-pBlockOffset)))
 
 	return rawPBlockData[pBlockOffset : pBlockOffset+dataLength], nil
 }
@@ -117,7 +125,7 @@ func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
 // `hasTailChecksum` will be true for any of the arrays of extent structs that
 // we read after the first. Those are located in the inode's IBlock data,
 // which is already covered by the inode checksum.
-func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, hasTailChecksum bool) (dataPBlock uint64, err error) {
+func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, hasTailChecksum bool) (dataPBlock uint64, hole bool, err error) {
 	defer func() {
 		if state := recover(); state != nil {
 			err = log.Wrap(state.(error))
@@ -154,21 +162,29 @@ func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, h
 			et = et
 		}
 
-		// Forward through the leaf-nodes on this level until we find one that
-		// extends beyond the logical-block we wanted.
-
+		// Find the leaf-extent that actually contains the logical block. An
+		// extent covers [first, first+count); a block matched by no extent is a
+		// hole (a sparse file) and reads as zeros, so report it as one rather
+		// than dereferencing a nil hit or underflowing the offset below.
 		var hit *ExtentLeafNode
 		for i, eln := range leafNodes {
-			if uint64(eln.EeFirstLogicalBlock+uint32(eln.EeLogicalBlockCount)) > lBlock {
+			first := uint64(eln.EeFirstLogicalBlock)
+			// ee_len with the high bit set marks an unwritten (preallocated)
+			// extent; its real length is the low 15 bits. Either way the block is
+			// mapped, so mask it for the range test.
+			count := uint64(eln.EeLogicalBlockCount & 0x7fff)
+			if lBlock >= first && lBlock < first+count {
 				hit = &leafNodes[i]
 				break
 			}
 		}
-
+		if hit == nil {
+			return 0, true, nil // hole
+		}
 		blockExtOffset := lBlock - uint64(hit.EeFirstLogicalBlock)
 		pBlock := hit.StartPhysicalBlock() + blockExtOffset
 
-		return pBlock, nil
+		return pBlock, false, nil
 	} else {
 		// Our nodes are interior/index nodes.
 
@@ -197,9 +213,9 @@ func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, h
 		}
 
 		if hit == nil {
-			log.Panicf("None of the index nodes at the current level of the "+
-				"extent-tree for inode had a logical-block less "+
-				"than what was requested (%d): %s", lBlock, en.inode.String())
+			// The requested block precedes every index node — a hole at the front
+			// of a sparse file.
+			return 0, true, nil
 		}
 
 		pBlock := hit.LeafPhysicalBlock()
@@ -228,9 +244,9 @@ func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, h
 		childExtentData, err := sb.ReadPhysicalBlock(pBlock, uint64(childExtentsLength))
 		log.PanicIf(err)
 
-		dataPBlock, err = en.parseHeader(childExtentData, lBlock, true)
+		dataPBlock, hole, err = en.parseHeader(childExtentData, lBlock, true)
 		log.PanicIf(err)
 
-		return dataPBlock, nil
+		return dataPBlock, hole, nil
 	}
 }
