@@ -6,7 +6,7 @@ import (
 	"path"
 	"testing"
 
-	"github.com/dsoprea/go-ext4"
+	"github.com/W-Floyd/go-ext4"
 	"github.com/dsoprea/go-logging"
 )
 

@@ -1,4 +1,4 @@
-module github.com/dsoprea/go-ext4
+module github.com/W-Floyd/go-ext4
 
 go 1.13
 
