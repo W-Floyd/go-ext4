@@ -97,7 +97,14 @@ func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
 	pBlockOffset := offset % blockSize
 
 	inodeIblock := en.inode.Data().IBlock[:]
-	pBlockNumber, hole, err := en.parseHeader(inodeIblock, lBlockNumber, false)
+
+	var pBlockNumber uint64
+	var hole bool
+	if en.inode.Flag(InodeFlagExtents) {
+		pBlockNumber, hole, err = en.parseHeader(inodeIblock, lBlockNumber, false)
+	} else {
+		pBlockNumber, hole, err = en.indirectBlock(inodeIblock, lBlockNumber)
+	}
 	log.PanicIf(err)
 
 	// If the inode's data stops mid-block, take just that amount.
@@ -249,4 +256,61 @@ func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, h
 
 		return dataPBlock, hole, nil
 	}
+}
+
+// indirectBlock maps a logical block through the legacy (ext2/3) block map
+// used by inodes without the extents flag: IBlock holds 15 LE uint32 pointers,
+// 12 direct then single-, double- and triple-indirect. A zero pointer at any
+// level is a hole.
+func (en *ExtentNavigator) indirectBlock(iblock []byte, lBlock uint64) (dataPBlock uint64, hole bool, err error) {
+	defer func() {
+		if state := recover(); state != nil {
+			err = log.Wrap(state.(error))
+		}
+	}()
+
+	sb := en.inode.BlockGroupDescriptor().Superblock()
+	perBlock := uint64(sb.BlockSize()) / 4
+
+	ptr := func(b []byte, i uint64) uint64 {
+		return uint64(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+
+	if lBlock < Ext4NdirBlocks {
+		pBlock := ptr(iblock, lBlock)
+		return pBlock, pBlock == 0, nil
+	}
+
+	// Per-level indices into the pointer blocks, most significant first.
+	var root uint64
+	var indices []uint64
+
+	rel := lBlock - Ext4NdirBlocks
+	switch {
+	case rel < perBlock:
+		root, indices = Ext4IndBlock, []uint64{rel}
+	case rel-perBlock < perBlock*perBlock:
+		rel -= perBlock
+		root, indices = Ext4DindBlock, []uint64{rel / perBlock, rel % perBlock}
+	default:
+		rel -= perBlock + perBlock*perBlock
+		if rel >= perBlock*perBlock*perBlock {
+			log.Panicf("logical block (%d) beyond triple-indirect range", lBlock)
+		}
+		root, indices = Ext4TindBlock, []uint64{rel / (perBlock * perBlock), (rel / perBlock) % perBlock, rel % perBlock}
+	}
+
+	pBlock := ptr(iblock, root)
+	for _, i := range indices {
+		if pBlock == 0 {
+			return 0, true, nil
+		}
+
+		data, err := sb.ReadPhysicalBlock(pBlock, (i+1)*4)
+		log.PanicIf(err)
+
+		pBlock = ptr(data, i)
+	}
+
+	return pBlock, pBlock == 0, nil
 }

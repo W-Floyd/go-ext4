@@ -223,11 +223,6 @@ func NewInodeWithReadSeeker(bgd *BlockGroupDescriptor, rs io.ReadSeeker, absolut
 	if inode.Flag(InodeFlagIndex) == true {
 		// TODO(dustin): Might be present in large directories. We might need to implement both mechanisms (this and "linear directories").
 		log.Panicf("hash-tree directories not currently supported")
-	} else if inode.Flag(InodeFlagExtents) == false && inode.Size() > 0 {
-		// A zero-length file has no data blocks and thus no extent tree, so the
-		// missing extents flag is expected there, not unsupported (per
-		// jasonjoo2010/go-ext4 403ce933f).
-		log.Panicf("only inodes having extent trees are supported")
 	}
 
 	return inode, nil
