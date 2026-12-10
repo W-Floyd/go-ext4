@@ -30,13 +30,23 @@ func NewDirectoryBrowser(rs io.ReadSeeker, inode *Inode) *DirectoryBrowser {
 // Next parses the next directory entry from the underlying inode data reader.
 // Returns `io.EOF` when done. This will also return the "." and ".." entries.
 func (db *DirectoryBrowser) Next() (de *DirectoryEntry, err error) {
+	// Inode 0 marks an unused record: a deleted entry, the metadata_csum tail,
+	// or an htree index block, whose fake entry spans the block. Skipping them
+	// reads a hash-tree directory linearly.
+	for {
+		de, err = db.next()
+		if err != nil || de.data.Inode != 0 {
+			return de, err
+		}
+	}
+}
+
+func (db *DirectoryBrowser) next() (de *DirectoryEntry, err error) {
 	defer func() {
 		if state := recover(); state != nil {
 			err = log.Wrap(state.(error))
 		}
 	}()
-
-	// TODO(dustin): !! We should be seeing an extra `ext4_dir_entry_tail` as the last entry, which has a similar structure to a normal entry but provides a checksum. However, it doesn't appear to be present.
 
 	if db.dataRead >= db.dataSize {
 		return nil, io.EOF

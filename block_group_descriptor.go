@@ -1,6 +1,7 @@
 package ext4
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"strconv"
@@ -58,9 +59,26 @@ func NewBlockGroupDescriptorWithReader(r io.Reader, sb *Superblock) (bgd *BlockG
 		}
 	}()
 
+	// Descriptors are 32 bytes without the 64bit feature (the Hi fields are
+	// absent and stay zero), s_desc_size with it. Reading a fixed 64 bytes
+	// misaligned every descriptor after the first on 32-bit filesystems.
+	size := 32
+	if sb.Is64Bit() {
+		size = int(sb.Data().SDescSize)
+	}
+
+	raw := make([]byte, size)
+
+	_, err = io.ReadFull(r, raw)
+	log.PanicIf(err)
+
+	if size < BlockGroupDescriptorSize {
+		raw = append(raw, make([]byte, BlockGroupDescriptorSize-size)...)
+	}
+
 	bgdd := new(BlockGroupDescriptorData)
 
-	err = binary.Read(r, binary.LittleEndian, bgdd)
+	err = binary.Read(bytes.NewReader(raw), binary.LittleEndian, bgdd)
 	log.PanicIf(err)
 
 	bgd = &BlockGroupDescriptor{

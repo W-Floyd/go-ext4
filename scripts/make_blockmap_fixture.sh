@@ -1,8 +1,10 @@
 #!/bin/sh
 # Regenerates assets/blockmap.ext4: every inode uses the legacy indirect block
 # map, but the superblock advertises the extent feature (set afterwards, which
-# converts nothing), as on real images mixing both. Contents must match
-# blockmapPattern / blockmapFiles in blockmap_test.go.
+# converts nothing), as on real images mixing both. 4000 blocks at 2048 per
+# group leaves a partial last group, and -N 256 puts later inodes in it.
+# e2fsck -D turns many/ into a hash-tree directory. Contents must match
+# blockmap_test.go.
 set -eu
 cd "$(dirname "$0")/.."
 stage=$(mktemp -d)
@@ -34,9 +36,14 @@ write("triple.bin", (70 << 20) + (4 << 10), [(70 << 20, 4 << 10)])
 os.makedirs(os.path.join(root, "subdir"))
 with open(os.path.join(root, "subdir", "nested.txt"), "w") as f:
     f.write("nested\n")
+os.makedirs(os.path.join(root, "many"))
+for i in range(200):
+    with open(os.path.join(root, "many", "entry-%03d-with-a-long-name" % i), "w") as f:
+        f.write("%d\n" % i)
 PY
 
 rm -f assets/blockmap.ext4
-mke2fs -q -t ext4 -O ^extent,^dir_index,^64bit,^metadata_csum -b 1024 -E root_owner=0:0 \
-    -d "$stage" assets/blockmap.ext4 4M
+mke2fs -q -t ext4 -O ^extent,^64bit -b 1024 -g 2048 -N 256 -E root_owner=0:0 \
+    -d "$stage" assets/blockmap.ext4 4000
+e2fsck -fyD assets/blockmap.ext4 >/dev/null 2>&1 || [ $? -le 1 ]
 tune2fs -O extent assets/blockmap.ext4 >/dev/null

@@ -411,7 +411,11 @@ func (sb *Superblock) BlockCount() uint64 {
 }
 
 func (sb *Superblock) BlockGroupCount() (blockGroups uint64) {
-	blockGroups = sb.BlockCount() / uint64(sb.data.SBlocksPerGroup)
+	// Ceiling division: a partial last group still counts. Floor division
+	// dropped it, so an inode in that group indexed past the descriptor list.
+	perGroup := uint64(sb.data.SBlocksPerGroup)
+	blocks := sb.BlockCount() - uint64(sb.data.SFirstDataBlock)
+	blockGroups = (blocks + perGroup - 1) / perGroup
 
 	// If we have less than one block-group's worth of blocks.
 	if blockGroups == 0 {

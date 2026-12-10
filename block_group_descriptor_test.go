@@ -36,8 +36,13 @@ func TestNewBlockGroupDescriptorWithReader(t *testing.T) {
 
 	actualConsumedBytes := currentPosition - bgdOffset
 
-	if actualConsumedBytes != int64(BlockGroupDescriptorSize) {
-		t.Fatalf("BGD parse did not consume the right amount of data: (%d) != (%d)", actualConsumedBytes, BlockGroupDescriptorSize)
+	expectedConsumedBytes := int64(32)
+	if sb.Is64Bit() {
+		expectedConsumedBytes = int64(sb.Data().SDescSize)
+	}
+
+	if actualConsumedBytes != expectedConsumedBytes {
+		t.Fatalf("BGD parse did not consume the right amount of data: (%d) != (%d)", actualConsumedBytes, expectedConsumedBytes)
 	}
 
 	if bgd.Data().BgChecksum != 0xeeda {

@@ -17,6 +17,7 @@ type directoryWalkQueueItem struct {
 type DirectoryWalk struct {
 	rs                   io.ReadSeeker
 	blockGroupDescriptor *BlockGroupDescriptor
+	bgdl                 *BlockGroupDescriptorList
 	inodeQueue           []directoryWalkQueueItem
 }
 
@@ -27,9 +28,14 @@ func NewDirectoryWalk(rs io.ReadSeeker, bgd *BlockGroupDescriptor, rootInodeNumb
 		}
 	}()
 
+	// Inodes are found through their own group's descriptor, not the root's.
+	bgdl, err := NewBlockGroupDescriptorListWithReadSeeker(rs, bgd.Superblock())
+	log.PanicIf(err)
+
 	dw = &DirectoryWalk{
 		rs:                   rs,
 		blockGroupDescriptor: bgd,
+		bgdl:                 bgdl,
 	}
 
 	inode, db, err := dw.openInode(rootInodeNumber)
@@ -52,7 +58,10 @@ func (dw *DirectoryWalk) openInode(inodeNumber int) (inode *Inode, db *Directory
 		}
 	}()
 
-	inode, err = NewInodeWithReadSeeker(dw.blockGroupDescriptor, dw.rs, inodeNumber)
+	bgd, err := dw.bgdl.GetWithAbsoluteInode(inodeNumber)
+	log.PanicIf(err)
+
+	inode, err = NewInodeWithReadSeeker(bgd, dw.rs, inodeNumber)
 	log.PanicIf(err)
 
 	db = NewDirectoryBrowser(dw.rs, inode)

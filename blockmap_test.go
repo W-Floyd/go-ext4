@@ -3,6 +3,7 @@ package ext4
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"io/ioutil"
 	"path"
@@ -31,7 +32,8 @@ func blockmapExpected(size int, regions ...blockmapRegion) []byte {
 	return buf
 }
 
-// Every inode in blockmap.ext4 (root included) uses the indirect block map.
+// Every inode in blockmap.ext4 (root included) uses the indirect block map;
+// many/ is also a hash-tree directory, read linearly.
 func TestBlockMap_Walk(t *testing.T) {
 	filepath := path.Join(assetsPath, "blockmap.ext4")
 
@@ -67,6 +69,7 @@ func TestBlockMap_Walk(t *testing.T) {
 	expectedNames := []string{
 		"double.bin",
 		"lost+found",
+		"many",
 		"single.bin",
 		"small.txt",
 		"sparse.bin",
@@ -74,9 +77,29 @@ func TestBlockMap_Walk(t *testing.T) {
 		"subdir/nested.txt",
 		"triple.bin",
 	}
+	for i := 0; i < 200; i++ {
+		expectedNames = append(expectedNames, fmt.Sprintf("many/entry-%03d-with-a-long-name", i))
+	}
+	sort.Strings(expectedNames)
 
 	if !reflect.DeepEqual(names, expectedNames) {
 		t.Fatalf("hierarchy not correct: %v", names)
+	}
+
+	// The fixture's last block group is partial; an inode there must resolve.
+	sb := bgd.Superblock()
+	if (sb.BlockCount()-uint64(sb.Data().SFirstDataBlock))%uint64(sb.Data().SBlocksPerGroup) == 0 {
+		t.Fatalf("fixture's last block group is not partial")
+	}
+	if sb.BlockGroupNumberWithAbsoluteInodeNumber(inodes["subdir/nested.txt"]) != int(sb.BlockGroupCount())-1 {
+		t.Fatalf("fixture inode not in the last block group")
+	}
+
+	mf, manyInode, err := GetInode(filepath, inodes["many"])
+	log.PanicIf(err)
+	mf.Close()
+	if !manyInode.Flag(InodeFlagIndex) {
+		t.Fatalf("fixture many/ is not a hash-tree directory")
 	}
 
 	files := []struct {
@@ -85,6 +108,7 @@ func TestBlockMap_Walk(t *testing.T) {
 	}{
 		{"small.txt", []byte("hello, block map\n")},
 		{"subdir/nested.txt", []byte("nested\n")},
+		{"many/entry-199-with-a-long-name", []byte("199\n")},
 		{"single.bin", blockmapExpected(100<<10, blockmapRegion{0, 100 << 10})},
 		{"double.bin", blockmapExpected(400<<10, blockmapRegion{0, 400 << 10})},
 		{"sparse.bin", blockmapExpected(600<<10,

@@ -217,14 +217,6 @@ func NewInodeWithReadSeeker(bgd *BlockGroupDescriptor, rs io.ReadSeeker, absolut
 		bgd:  bgd,
 	}
 
-	// Assert our present operating assumptions in order to stabilize
-	// development.
-
-	if inode.Flag(InodeFlagIndex) == true {
-		// TODO(dustin): Might be present in large directories. We might need to implement both mechanisms (this and "linear directories").
-		log.Panicf("hash-tree directories not currently supported")
-	}
-
 	return inode, nil
 }
 
