@@ -30,6 +30,12 @@ func TestInodeReader_Read(t *testing.T) {
 	if bytes.Compare(actualBytes, expectedBytes) != 0 {
 		t.Fatalf("Bytes not read correctly.")
 	}
+
+	if !inode.Flag(InodeFlagExtents) {
+		t.Fatalf("fixture inode unexpectedly uses the indirect block map")
+	}
+
+	checkBlockRuns(t, f, inode, actualBytes)
 }
 
 func TestInodeReader_Skip(t *testing.T) {

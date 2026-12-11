@@ -3,6 +3,7 @@ package ext4
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -69,4 +70,84 @@ func ExampleExtentNavigator_Read() {
 	// The Project Gutenberg EBook of The Jungle, by Upton Sinclair
 	//
 	// This eBook is for the use of anyo
+}
+
+// checkBlockRuns asserts that BlockRuns, read straight from the image, yields
+// `data` (the inode's content) with unmapped blocks as zeros, and that the runs
+// are sorted, disjoint and maximal. It returns the number of holes.
+func checkBlockRuns(t *testing.T, f *os.File, inode *Inode, data []byte) (holes uint64) {
+	en := NewExtentNavigatorWithReadSeeker(f, inode)
+
+	runs, err := en.BlockRuns()
+	log.PanicIf(err)
+
+	blockSize := uint64(inode.BlockGroupDescriptor().Superblock().BlockSize())
+	size := uint64(len(data))
+	nBlocks := (size + blockSize - 1) / blockSize
+
+	mapped := make([]bool, nBlocks)
+	for i, r := range runs {
+		if r.Count == 0 || r.Logical+r.Count > nBlocks {
+			t.Fatalf("run (%d) out of range: %+v", i, r)
+		}
+		if i > 0 {
+			prev := runs[i-1]
+			if prev.Logical+prev.Count > r.Logical {
+				t.Fatalf("runs (%d) and (%d) unsorted or overlapping: %+v %+v", i-1, i, prev, r)
+			}
+			if prev.Logical+prev.Count == r.Logical && prev.Physical+prev.Count == r.Physical {
+				t.Fatalf("runs (%d) and (%d) not merged: %+v %+v", i-1, i, prev, r)
+			}
+		}
+
+		for j := uint64(0); j < r.Count; j++ {
+			lBlock := r.Logical + j
+			mapped[lBlock] = true
+
+			pBlock, hole, err := en.PhysicalBlock(lBlock)
+			log.PanicIf(err)
+			if hole || pBlock != r.Physical+j {
+				t.Fatalf("PhysicalBlock(%d) = (%d, %v), run says (%d)", lBlock, pBlock, hole, r.Physical+j)
+			}
+		}
+
+		start := r.Logical * blockSize
+		end := (r.Logical + r.Count) * blockSize
+		if end > size {
+			end = size
+		}
+
+		actual := make([]byte, end-start)
+		_, err := f.ReadAt(actual, int64(r.Physical*blockSize))
+		log.PanicIf(err)
+
+		if !bytes.Equal(actual, data[start:end]) {
+			t.Fatalf("run (%d) image bytes differ from inode data: %+v", i, r)
+		}
+	}
+
+	zero := make([]byte, blockSize)
+	for lBlock, ok := range mapped {
+		if ok {
+			continue
+		}
+		holes++
+
+		_, hole, err := en.PhysicalBlock(uint64(lBlock))
+		log.PanicIf(err)
+		if !hole {
+			t.Fatalf("logical block (%d) mapped but in no run", lBlock)
+		}
+
+		start := uint64(lBlock) * blockSize
+		end := start + blockSize
+		if end > size {
+			end = size
+		}
+		if !bytes.Equal(data[start:end], zero[:end-start]) {
+			t.Fatalf("hole at logical block (%d) not zero", lBlock)
+		}
+	}
+
+	return holes
 }

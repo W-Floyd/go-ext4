@@ -96,15 +96,7 @@ func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
 	lBlockNumber := offset / blockSize
 	pBlockOffset := offset % blockSize
 
-	inodeIblock := en.inode.Data().IBlock[:]
-
-	var pBlockNumber uint64
-	var hole bool
-	if en.inode.Flag(InodeFlagExtents) {
-		pBlockNumber, hole, err = en.parseHeader(inodeIblock, lBlockNumber, false)
-	} else {
-		pBlockNumber, hole, err = en.indirectBlock(inodeIblock, lBlockNumber)
-	}
+	pBlockNumber, hole, err := en.PhysicalBlock(lBlockNumber)
 	log.PanicIf(err)
 
 	// If the inode's data stops mid-block, take just that amount.
@@ -124,6 +116,75 @@ func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
 	log.PanicIf(err)
 
 	return rawPBlockData[pBlockOffset : pBlockOffset+dataLength], nil
+}
+
+// PhysicalBlock returns the image block holding logical block `lBlock` of the
+// inode's data, or hole=true if the block is unmapped (it reads as zeros).
+// Unwritten extents are reported as mapped, matching Read.
+func (en *ExtentNavigator) PhysicalBlock(lBlock uint64) (pBlock uint64, hole bool, err error) {
+	defer func() {
+		if state := recover(); state != nil {
+			err = log.Wrap(state.(error))
+		}
+	}()
+
+	// IBlock holds file bytes here, not a block map.
+	if en.inode.Flag(InodeFlagInlineData) {
+		log.Panicf("inode has inline data; no block mapping")
+	}
+
+	iblock := en.inode.Data().IBlock[:]
+
+	if en.inode.Flag(InodeFlagExtents) {
+		pBlock, hole, err = en.parseHeader(iblock, lBlock, false)
+	} else {
+		pBlock, hole, err = en.indirectBlock(iblock, lBlock)
+	}
+	log.PanicIf(err)
+
+	return pBlock, hole, nil
+}
+
+// BlockRun maps Count logical blocks starting at Logical to the image blocks
+// starting at Physical.
+type BlockRun struct {
+	Logical, Physical, Count uint64
+}
+
+// BlockRuns returns the inode's mapped blocks within its size, in logical
+// order, merging blocks contiguous both logically and physically. Holes are
+// omitted.
+func (en *ExtentNavigator) BlockRuns() (runs []BlockRun, err error) {
+	defer func() {
+		if state := recover(); state != nil {
+			err = log.Wrap(state.(error))
+		}
+	}()
+
+	blockSize := uint64(en.inode.BlockGroupDescriptor().Superblock().BlockSize())
+	nBlocks := (en.inode.Size() + blockSize - 1) / blockSize
+
+	runs = make([]BlockRun, 0)
+	for lBlock := uint64(0); lBlock < nBlocks; lBlock++ {
+		pBlock, hole, err := en.PhysicalBlock(lBlock)
+		log.PanicIf(err)
+
+		if hole {
+			continue
+		}
+
+		if n := len(runs); n > 0 {
+			last := &runs[n-1]
+			if last.Logical+last.Count == lBlock && last.Physical+last.Count == pBlock {
+				last.Count++
+				continue
+			}
+		}
+
+		runs = append(runs, BlockRun{Logical: lBlock, Physical: pBlock, Count: 1})
+	}
+
+	return runs, nil
 }
 
 // parseHeader parses the extent header and then recursively processes the

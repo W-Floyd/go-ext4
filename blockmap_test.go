@@ -116,6 +116,7 @@ func TestBlockMap_Walk(t *testing.T) {
 		{"triple.bin", blockmapExpected((70<<20)+(4<<10), blockmapRegion{70 << 20, 4 << 10})},
 	}
 
+	holes := uint64(0)
 	for _, tc := range files {
 		t.Run(tc.path, func(t *testing.T) {
 			ff, fileInode, err := GetInode(filepath, inodes[tc.path])
@@ -133,6 +134,12 @@ func TestBlockMap_Walk(t *testing.T) {
 			if !bytes.Equal(actual, tc.expected) {
 				t.Fatalf("bytes not read correctly")
 			}
+
+			holes += checkBlockRuns(t, ff, fileInode, actual)
 		})
+	}
+
+	if holes == 0 {
+		t.Fatalf("no fixture file exercised a hole")
 	}
 }
