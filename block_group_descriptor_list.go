@@ -13,8 +13,8 @@ type BlockGroupDescriptorList struct {
 
 // NewBlockGroupDescriptorListWithReadSeeker returns a
 // `BlockGroupDescriptorsList`, which has all block-group-descriptors in a big
-// slice. Filesystems with the flex_bg capability flag (most) will group all of
-// the BGD data together right at the top.
+// slice. The descriptors are contiguous after the superblock with or without
+// flex_bg, which only moves the bitmaps and inode tables they point to.
 func NewBlockGroupDescriptorListWithReadSeeker(rs io.ReadSeeker, sb *Superblock) (bgdl *BlockGroupDescriptorList, err error) {
 	defer func() {
 		if state := recover(); state != nil {

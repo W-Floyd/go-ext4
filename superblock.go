@@ -294,8 +294,6 @@ func NewSuperblockWithReader(rs io.ReadSeeker) (sb *Superblock, err error) {
 
 	if sb.HasIncompatibleFeature(SbFeatureIncompatMetaBg) == true {
 		log.Panicf("meta_bg feature not supported")
-	} else if sb.HasIncompatibleFeature(SbFeatureIncompatFlexBg) == false {
-		log.Panicf("only filesystems with flex_bg are supported")
 	} else if sb.HasIncompatibleFeature(SbFeatureIncompatCompression) == true {
 		log.Panicf("only uncompressed filesystems are supported")
 	} else if sb.HasIncompatibleFeature(SbFeatureIncompatFiletype) == false {
