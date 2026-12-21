@@ -55,6 +55,21 @@ func (eln *ExtentLeafNode) StartPhysicalBlock() uint64 {
 	return (uint64(eln.EeStartPhysicalBlockHi) << 32) | uint64(eln.EeStartPhysicalBlockLo)
 }
 
+// Length is how many blocks the extent covers, and whether they are unwritten
+// (preallocated, reading as zeros): ee_len up to 32768 is a written extent of
+// that many blocks, above it an unwritten one of ee_len-32768, as the kernel's
+// ext4_ext_get_actual_len reads it.
+func (eln *ExtentLeafNode) Length() (blocks uint64, unwritten bool) {
+	if eln == nil {
+		return 0, false
+	}
+	n := uint64(eln.EeLogicalBlockCount)
+	if n > 1<<15 {
+		return n - 1<<15, true
+	}
+	return n, false
+}
+
 func (eln *ExtentLeafNode) String() string {
 	return fmt.Sprintf("ExtentLeafNode<FIRST-LBLOCK=(%d) LBLOCK-COUNT=(%d) START-PBLOCK=(%d)>", eln.EeFirstLogicalBlock, eln.EeLogicalBlockCount, eln.StartPhysicalBlock())
 }
@@ -237,17 +252,14 @@ func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, h
 		var hit *ExtentLeafNode
 		for i, eln := range leafNodes {
 			first := uint64(eln.EeFirstLogicalBlock)
-			// ee_len with the high bit set marks an unwritten (preallocated)
-			// extent; its real length is the low 15 bits. Either way the block is
-			// mapped, so mask it for the range test.
-			count := uint64(eln.EeLogicalBlockCount & 0x7fff)
+			count, _ := eln.Length()
 			if lBlock >= first && lBlock < first+count {
 				hit = &leafNodes[i]
 				break
 			}
 		}
-		if hit == nil {
-			return 0, true, nil // hole
+		if _, unwritten := hit.Length(); hit == nil || unwritten {
+			return 0, true, nil // hole; an unwritten extent reads as zeros too
 		}
 		blockExtOffset := lBlock - uint64(hit.EeFirstLogicalBlock)
 		pBlock := hit.StartPhysicalBlock() + blockExtOffset

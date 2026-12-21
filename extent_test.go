@@ -2,6 +2,7 @@ package ext4
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
@@ -150,4 +151,36 @@ func checkBlockRuns(t *testing.T, f *os.File, inode *Inode, data []byte) (holes 
 	}
 
 	return holes
+}
+
+// TestExtentLeafLength maps blocks through one leaf extent, at physical block
+// 1000, of each ee_len: 32768 is the longest written extent, above it unwritten
+// ones, which read as holes.
+func TestExtentLeafLength(t *testing.T) {
+	tests := []struct {
+		eeLen  uint16
+		lBlock uint64
+		hole   bool
+	}{
+		{1, 0, false},
+		{1, 1, true},
+		{32767, 32766, false},
+		{32768, 0, false},
+		{32768, 32767, false},
+		{32768, 32768, true},
+		{32769, 0, true},
+		{65535, 32766, true},
+		{65535, 32767, true},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprint(tt.eeLen, "/", tt.lBlock), func(t *testing.T) {
+			var b bytes.Buffer
+			binary.Write(&b, binary.LittleEndian, ExtentHeaderNode{EhMagic: ExtentMagic, EhEntryCount: 1, EhMax: 4})
+			binary.Write(&b, binary.LittleEndian, ExtentLeafNode{EeLogicalBlockCount: tt.eeLen, EeStartPhysicalBlockLo: 1000})
+			pBlock, hole, err := (&ExtentNavigator{}).parseHeader(b.Bytes(), tt.lBlock, false)
+			if err != nil || hole != tt.hole || !hole && pBlock != 1000+tt.lBlock {
+				t.Fatalf("parseHeader = (%d, %v, %v), want hole %v", pBlock, hole, err, tt.hole)
+			}
+		})
+	}
 }
