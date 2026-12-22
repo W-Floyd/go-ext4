@@ -170,8 +170,10 @@ type InodeData struct {
 }
 
 type Inode struct {
-	data *InodeData
-	bgd  *BlockGroupDescriptor
+	data   *InodeData
+	bgd    *BlockGroupDescriptor
+	number int
+	raw    []byte // The whole on-disk inode; only read if it has inline data.
 }
 
 func (inode *Inode) String() string {
@@ -213,8 +215,19 @@ func NewInodeWithReadSeeker(bgd *BlockGroupDescriptor, rs io.ReadSeeker, absolut
 	log.PanicIf(err)
 
 	inode = &Inode{
-		data: id,
-		bgd:  bgd,
+		data:   id,
+		bgd:    bgd,
+		number: absoluteInodeNumber,
+	}
+
+	if inode.Flag(InodeFlagInlineData) {
+		_, err = rs.Seek(int64(offset), io.SeekStart)
+		log.PanicIf(err)
+
+		inode.raw = make([]byte, sb.Data().SInodeSize)
+
+		_, err = io.ReadFull(rs, inode.raw)
+		log.PanicIf(err)
 	}
 
 	return inode, nil

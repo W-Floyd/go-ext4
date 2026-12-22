@@ -19,6 +19,7 @@ type DirectoryWalk struct {
 	blockGroupDescriptor *BlockGroupDescriptor
 	bgdl                 *BlockGroupDescriptorList
 	inodeQueue           []directoryWalkQueueItem
+	inlineSeen           map[int]bool
 }
 
 func NewDirectoryWalk(rs io.ReadSeeker, bgd *BlockGroupDescriptor, rootInodeNumber int) (dw *DirectoryWalk, err error) {
@@ -36,6 +37,7 @@ func NewDirectoryWalk(rs io.ReadSeeker, bgd *BlockGroupDescriptor, rootInodeNumb
 		rs:                   rs,
 		blockGroupDescriptor: bgd,
 		bgdl:                 bgdl,
+		inlineSeen:           make(map[int]bool),
 	}
 
 	inode, db, err := dw.openInode(rootInodeNumber)
@@ -63,6 +65,14 @@ func (dw *DirectoryWalk) openInode(inodeNumber int) (inode *Inode, db *Directory
 
 	inode, err = NewInodeWithReadSeeker(bgd, dw.rs, inodeNumber)
 	log.PanicIf(err)
+
+	// A corrupt directory can list itself or a parent, which would never end.
+	if inode.Flag(InodeFlagInlineData) {
+		if dw.inlineSeen[inodeNumber] {
+			log.Panicf("inline directory inode (%d) is listed more than once", inodeNumber)
+		}
+		dw.inlineSeen[inodeNumber] = true
+	}
 
 	db = NewDirectoryBrowser(dw.rs, inode)
 

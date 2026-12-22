@@ -95,7 +95,7 @@ func NewExtentNavigatorWithReadSeeker(rs io.ReadSeeker, inode *Inode) *ExtentNav
 }
 
 // Read returns the inode data from the given offset to the end of the logical
-// block that it's found in.
+// block that it's found in, or to the end of the data if it is inline.
 //
 // "logical", meaning that (0) refers to the first block of this inode's data.
 func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
@@ -104,6 +104,17 @@ func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
 			err = log.Wrap(state.(error))
 		}
 	}()
+
+	if en.inode.Flag(InodeFlagInlineData) {
+		data, err := en.inode.InlineData()
+		log.PanicIf(err)
+
+		if offset > uint64(len(data)) {
+			log.Panicf("offset (%d) is past the inline data (%d)", offset, len(data))
+		}
+
+		return data[offset:], nil
+	}
 
 	sb := en.inode.BlockGroupDescriptor().Superblock()
 

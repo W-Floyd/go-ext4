@@ -15,9 +15,28 @@ type DirectoryBrowser struct {
 
 	dataSize uint64
 	dataRead uint64
+
+	// Set only for an inline directory, which is parsed up front; inlineErr is
+	// returned once the entries before it have been.
+	inline        bool
+	inlineEntries []*DirectoryEntry
+	inlineErr     error
 }
 
 func NewDirectoryBrowser(rs io.ReadSeeker, inode *Inode) *DirectoryBrowser {
+	if inode.Flag(InodeFlagInlineData) {
+		entries, err := inode.inlineDirectoryEntries()
+		if err == nil {
+			err = io.EOF
+		}
+
+		return &DirectoryBrowser{
+			inline:        true,
+			inlineEntries: entries,
+			inlineErr:     err,
+		}
+	}
+
 	en := NewExtentNavigatorWithReadSeeker(rs, inode)
 	ir := NewInodeReader(en)
 
@@ -47,6 +66,15 @@ func (db *DirectoryBrowser) next() (de *DirectoryEntry, err error) {
 			err = log.Wrap(state.(error))
 		}
 	}()
+
+	if db.inline {
+		if len(db.inlineEntries) == 0 {
+			return nil, db.inlineErr
+		}
+
+		de, db.inlineEntries = db.inlineEntries[0], db.inlineEntries[1:]
+		return de, nil
+	}
 
 	if db.dataRead >= db.dataSize {
 		return nil, io.EOF

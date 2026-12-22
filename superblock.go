@@ -306,10 +306,6 @@ func NewSuperblockWithReader(rs io.ReadSeeker) (sb *Superblock, err error) {
 		log.Panicf("external journal devices are not supported")
 	} else if sb.HasIncompatibleFeature(SbFeatureIncompatLargeDir) == true {
 		log.Panicf("large-dirs are not supported")
-	} else if sb.HasIncompatibleFeature(SbFeatureIncompatInlineData) == true {
-		// Data may be stored directly in the inode for small files.
-
-		log.Panicf("inline-data not supported")
 	} else if sb.HasIncompatibleFeature(SbFeatureIncompatEncrypt) == true {
 		log.Panicf("encrypted filesystems not supported")
 	}
@@ -320,8 +316,8 @@ func NewSuperblockWithReader(rs io.ReadSeeker) (sb *Superblock, err error) {
 	// SbFeatureIncompatMmp: Ignoring because we're not involved in mounting
 	// (and not writing, besides).
 
-	// SbFeatureIncompatLargeExtendedAttributeValues: Ignoring because we don't
-	// currently read xattr's.
+	// SbFeatureIncompatLargeExtendedAttributeValues: Ignoring because the
+	// only xattr we read is inline data, which fails if it is stored that way.
 
 	// SbFeatureIncompatCsumSeed: Ignoring because we're not concerned with
 	// mount semantics.
