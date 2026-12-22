@@ -13,8 +13,8 @@ type BlockGroupDescriptorList struct {
 
 // NewBlockGroupDescriptorListWithReadSeeker returns a
 // `BlockGroupDescriptorsList`, which has all block-group-descriptors in a big
-// slice. The descriptors are contiguous after the superblock with or without
-// flex_bg, which only moves the bitmaps and inode tables they point to.
+// slice. flex_bg doesn't move the descriptors, only the bitmaps and inode
+// tables they point to; meta_bg does.
 func NewBlockGroupDescriptorListWithReadSeeker(rs io.ReadSeeker, sb *Superblock) (bgdl *BlockGroupDescriptorList, err error) {
 	defer func() {
 		if state := recover(); state != nil {
@@ -24,17 +24,29 @@ func NewBlockGroupDescriptorListWithReadSeeker(rs io.ReadSeeker, sb *Superblock)
 
 	// QUESTION(dustin): This whole group is replicated/backed-up along with the superblock?
 
-	// currentBlock initially points at the block with the first BGD.
-	initialBlock := uint64(sb.Data().SFirstDataBlock) + 1
-	initialOffset := initialBlock * uint64(sb.BlockSize())
+	descriptorSize := sb.blockGroupDescriptorSize()
+	if descriptorSize < 32 || descriptorSize > int(sb.BlockSize()) {
+		log.Panicf("group-descriptor size not valid: (%d)", descriptorSize)
+	}
 
-	_, err = rs.Seek(int64(initialOffset), io.SeekStart)
-	log.PanicIf(err)
-
+	perBlock := uint64(int(sb.BlockSize()) / descriptorSize)
 	blockGroupsCount := sb.BlockGroupCount()
+
+	if sb.HasIncompatibleFeature(SbFeatureIncompatMetaBg) &&
+		uint64(sb.Data().SFirstMetaBg) > (blockGroupsCount+perBlock-1)/perBlock {
+		log.Panicf("first meta block-group not valid: (%d)", sb.Data().SFirstMetaBg)
+	}
+
 	bgds := make([]*BlockGroupDescriptor, blockGroupsCount)
 
 	for i := uint64(0); i < blockGroupsCount; i++ {
+		if i%perBlock == 0 {
+			offset := sb.blockGroupDescriptorBlock(i/perBlock) * uint64(sb.BlockSize())
+
+			_, err = rs.Seek(int64(offset), io.SeekStart)
+			log.PanicIf(err)
+		}
+
 		bgd, err := NewBlockGroupDescriptorWithReader(rs, sb)
 		log.PanicIf(err)
 

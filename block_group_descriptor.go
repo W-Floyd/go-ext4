@@ -62,10 +62,7 @@ func NewBlockGroupDescriptorWithReader(r io.Reader, sb *Superblock) (bgd *BlockG
 	// Descriptors are 32 bytes without the 64bit feature (the Hi fields are
 	// absent and stay zero), s_desc_size with it. Reading a fixed 64 bytes
 	// misaligned every descriptor after the first on 32-bit filesystems.
-	size := 32
-	if sb.Is64Bit() {
-		size = int(sb.Data().SDescSize)
-	}
+	size := sb.blockGroupDescriptorSize()
 
 	raw := make([]byte, size)
 

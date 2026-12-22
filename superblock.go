@@ -292,9 +292,7 @@ func NewSuperblockWithReader(rs io.ReadSeeker) (sb *Superblock, err error) {
 
 	// Assert our present operating assumptions in order to stabilize development.
 
-	if sb.HasIncompatibleFeature(SbFeatureIncompatMetaBg) == true {
-		log.Panicf("meta_bg feature not supported")
-	} else if sb.HasIncompatibleFeature(SbFeatureIncompatCompression) == true {
+	if sb.HasIncompatibleFeature(SbFeatureIncompatCompression) == true {
 		log.Panicf("only uncompressed filesystems are supported")
 	} else if sb.HasIncompatibleFeature(SbFeatureIncompatFiletype) == false {
 		log.Panicf("only directory-entries with a filetype are supported")
@@ -417,6 +415,59 @@ func (sb *Superblock) BlockGroupCount() (blockGroups uint64) {
 	}
 
 	return blockGroups
+}
+
+// blockGroupDescriptorSize is 32 bytes without the 64bit feature, s_desc_size
+// with it.
+func (sb *Superblock) blockGroupDescriptorSize() int {
+	if sb.is64Bit {
+		return int(sb.data.SDescSize)
+	}
+	return 32
+}
+
+// blockGroupHasSuperblock is whether the group starts with the superblock or a
+// copy of it, as the kernel's ext4_bg_has_super decides it.
+func (sb *Superblock) blockGroupHasSuperblock(group uint64) bool {
+	if group == 0 {
+		return true
+	} else if sb.HasCompatibleFeature(SbFeatureCompatSparseSuperblockV2) {
+		return group == uint64(sb.data.SBackupBgs[0]) || group == uint64(sb.data.SBackupBgs[1])
+	} else if group == 1 || !sb.HasReadonlyCompatibleFeature(SbFeatureRoCompatSparseSuper) {
+		return true
+	}
+
+	for _, base := range []uint64{3, 5, 7} {
+		n := group
+		for n%base == 0 {
+			n /= base
+		}
+		if n == 1 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// blockGroupDescriptorBlock returns where the nth block of group descriptors
+// is, as the kernel's descriptor_loc does. They are contiguous after the
+// superblock, except that with meta_bg those from s_first_meta_bg on are each
+// in the first group they describe.
+func (sb *Superblock) blockGroupDescriptorBlock(n uint64) uint64 {
+	superblockBlock := uint64(Superblock0Offset) / uint64(sb.blockSize)
+
+	if !sb.HasIncompatibleFeature(SbFeatureIncompatMetaBg) || n < uint64(sb.data.SFirstMetaBg) || n == 0 {
+		return superblockBlock + 1 + n
+	}
+
+	group := n * uint64(int(sb.blockSize)/sb.blockGroupDescriptorSize())
+	block := uint64(sb.data.SFirstDataBlock) + group*uint64(sb.data.SBlocksPerGroup)
+	if sb.blockGroupHasSuperblock(group) {
+		block++
+	}
+
+	return block
 }
 
 func (sb *Superblock) Dump() {
