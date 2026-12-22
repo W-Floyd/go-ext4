@@ -109,7 +109,7 @@ func (db *DirectoryBrowser) next() (de *DirectoryEntry, err error) {
 	err = binary.Read(b, binary.LittleEndian, &raw.FileType)
 	log.PanicIf(err)
 
-	raw.Name = record[2 : 2+raw.NameLen]
+	raw.Name = record[2 : 2+int(raw.NameLen)]
 
 	// Done. Wrap up.
 

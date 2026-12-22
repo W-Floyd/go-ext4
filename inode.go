@@ -265,6 +265,16 @@ func (inode *Inode) Flag(flag int) bool {
 	return (inode.data.IFlags & uint32(flag)) > 0
 }
 
+// isFastSymlink is whether the inode is a symlink with its target in IBlock, as
+// e2fsprogs decides it. Such an inode has no flag to say so.
+func (inode *Inode) isFastSymlink() bool {
+	const formatMask, symlink = 0xf000, 0xa000
+
+	return inode.data.IMode&formatMask == symlink &&
+		!inode.Flag(InodeFlagInlineData) && !inode.Flag(InodeFlagExtents) &&
+		inode.Size() > 0 && inode.Size() < uint64(len(inode.data.IBlock))
+}
+
 func (inode *Inode) Dump() {
 	defer func() {
 		if state := recover(); state != nil {

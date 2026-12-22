@@ -79,7 +79,7 @@ func TestNewJournalSuperblock_NextBlock(t *testing.T) {
 	}
 }
 
-func ExampleNewJournalSuperblock_NextBlock_Blocks() {
+func ExampleJournalSuperblock_NextBlock_blocks() {
 	filepath := path.Join(assetsPath, "journal.ext4")
 
 	f, inode, err := GetJournalInode(filepath)
@@ -111,7 +111,7 @@ func ExampleNewJournalSuperblock_NextBlock_Blocks() {
 	// DescriptorBlock<TAGS=(6) DATA-LENGTH=(1024)>
 }
 
-func ExampleNewJournalSuperblock_NextBlock_Descriptors() {
+func ExampleJournalSuperblock_NextBlock_descriptors() {
 	filepath := path.Join(assetsPath, "journal.ext4")
 
 	f, inode, err := GetJournalInode(filepath)

@@ -9,6 +9,7 @@ import (
 	"path"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/dsoprea/go-logging"
@@ -118,7 +119,15 @@ func TestInlineData_Walk(t *testing.T) {
 		files[fmt.Sprintf("grown/entry-%02d", i)] = []byte(fmt.Sprintf("%d\n", i))
 	}
 
-	expectedNames := []string{"grown", "lost+found", "small", "spill"}
+	files["grown/"+strings.Repeat("n", 255)] = []byte("long\n")
+
+	// Neither inline nor in blocks: a short symlink's target is in i_block.
+	fastSymlinks := map[string]bool{"links/l1": true, "links/l59": true}
+	for _, n := range []int{1, 59, 60, 150, 500} {
+		files[fmt.Sprintf("links/l%d", n)] = bytes.Repeat([]byte("t"), n)
+	}
+
+	expectedNames := []string{"grown", "links", "lost+found", "small", "spill"}
 	for name := range files {
 		expectedNames = append(expectedNames, name)
 	}
@@ -131,7 +140,7 @@ func TestInlineData_Walk(t *testing.T) {
 	for name, expected := range files {
 		inode := image.inode(inodes[name])
 
-		if inline := name != "f5000"; inode.Flag(InodeFlagInlineData) != inline {
+		if inline := name != "f5000" && name != "links/l500" && !fastSymlinks[name]; inode.Flag(InodeFlagInlineData) != inline {
 			t.Fatalf("%s: fixture inode inline is not %v", name, inline)
 		}
 
@@ -139,6 +148,13 @@ func TestInlineData_Walk(t *testing.T) {
 		log.PanicIf(err)
 		if !bytes.Equal(actual, expected) {
 			t.Fatalf("%s: bytes not read correctly", name)
+		}
+
+		if name != "f5000" && name != "links/l500" {
+			_, _, err = NewExtentNavigatorWithReadSeeker(bytes.NewReader(image.raw), inode).PhysicalBlock(0)
+			if err == nil {
+				t.Fatalf("%s: inode without blocks has a block mapping", name)
+			}
 		}
 
 		data, err := inode.InlineData()
@@ -151,11 +167,6 @@ func TestInlineData_Walk(t *testing.T) {
 		log.PanicIf(err)
 		if !bytes.Equal(data, expected) {
 			t.Fatalf("%s: inline data not correct", name)
-		}
-
-		_, _, err = NewExtentNavigatorWithReadSeeker(bytes.NewReader(image.raw), inode).PhysicalBlock(0)
-		if err == nil {
-			t.Fatalf("%s: inline inode has a block mapping", name)
 		}
 	}
 
@@ -330,6 +341,25 @@ func TestInlineData_Modified(t *testing.T) {
 				t.Fatalf("bytes not read correctly")
 			}
 		})
+	}
+}
+
+func TestDirectoryWalk_BlockLoop(t *testing.T) {
+	image := openInlineImage(t)
+	inodes, err := image.walk(t)
+	log.PanicIf(err)
+
+	inode := image.inode(inodes["grown"])
+	block, _, err := NewExtentNavigatorWithReadSeeker(bytes.NewReader(image.raw), inode).PhysicalBlock(0)
+	log.PanicIf(err)
+
+	// The third record, after "." and "..", becomes the directory itself.
+	record := image.raw[int(block)*int(image.bgdl.sb.BlockSize())+24:]
+	binary.LittleEndian.PutUint32(record, uint32(inodes["grown"]))
+	record[7] = FileTypeDirectory
+
+	if _, err := image.walk(t); err == nil {
+		t.Fatalf("directory that lists itself was walked without an error")
 	}
 }
 

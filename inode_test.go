@@ -42,7 +42,7 @@ func TestNewInodeWithReadSeeker_RootInode(t *testing.T) {
 	}
 }
 
-func ExampleNewInodeWithReadSeeker_RootDirectoryInode() {
+func ExampleNewInodeWithReadSeeker_rootDirectoryInode() {
 	filepath := path.Join(assetsPath, "tiny.ext4")
 
 	f, err := os.Open(filepath)
@@ -105,7 +105,7 @@ func TestNewInodeWithReadSeeker_FileInode(t *testing.T) {
 	}
 }
 
-func ExampleNewInodeWithReadSeeker_FileInode() {
+func ExampleNewInodeWithReadSeeker_fileInode() {
 	filepath := path.Join(assetsPath, "tiny.ext4")
 
 	f, err := os.Open(filepath)

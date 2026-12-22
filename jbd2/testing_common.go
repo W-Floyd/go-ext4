@@ -3,14 +3,13 @@ package jbd2
 import (
 	"io"
 	"os"
-	"path"
 
 	"github.com/W-Floyd/go-ext4"
 	"github.com/dsoprea/go-logging"
 )
 
 var (
-	assetsPath = path.Join(os.Getenv("GOPATH"), "src", "github.com", "dsoprea", "go-ext4", "jbd2", "assets")
+	assetsPath = "assets"
 )
 
 // GetJournalInode returns inode and file structs. It's the responsibility of

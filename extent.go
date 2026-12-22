@@ -95,7 +95,8 @@ func NewExtentNavigatorWithReadSeeker(rs io.ReadSeeker, inode *Inode) *ExtentNav
 }
 
 // Read returns the inode data from the given offset to the end of the logical
-// block that it's found in, or to the end of the data if it is inline.
+// block that it's found in, or to the end of the data if the inode
+// itself holds it: inline data, or a short symlink's target.
 //
 // "logical", meaning that (0) refers to the first block of this inode's data.
 func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
@@ -105,12 +106,17 @@ func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
 		}
 	}()
 
-	if en.inode.Flag(InodeFlagInlineData) {
-		data, err := en.inode.InlineData()
-		log.PanicIf(err)
+	if en.inode.Flag(InodeFlagInlineData) || en.inode.isFastSymlink() {
+		var data []byte
+		if en.inode.isFastSymlink() {
+			data = append(data, en.inode.data.IBlock[:en.inode.Size()]...)
+		} else {
+			data, err = en.inode.InlineData()
+			log.PanicIf(err)
+		}
 
 		if offset > uint64(len(data)) {
-			log.Panicf("offset (%d) is past the inline data (%d)", offset, len(data))
+			log.Panicf("offset (%d) is past the data in the inode (%d)", offset, len(data))
 		}
 
 		return data[offset:], nil
@@ -157,6 +163,8 @@ func (en *ExtentNavigator) PhysicalBlock(lBlock uint64) (pBlock uint64, hole boo
 	// IBlock holds file bytes here, not a block map.
 	if en.inode.Flag(InodeFlagInlineData) {
 		log.Panicf("inode has inline data; no block mapping")
+	} else if en.inode.isFastSymlink() {
+		log.Panicf("symlink's target is in its inode; no block mapping")
 	}
 
 	iblock := en.inode.Data().IBlock[:]

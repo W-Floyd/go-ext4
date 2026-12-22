@@ -29,6 +29,11 @@ for i in range(10):
     write("spill/entry-%d" % i, b"%d\n" % i)
 for i in range(60):
     write("grown/entry-%02d" % i, b"%d\n" % i)
+write("grown/" + "n" * 255, b"long\n")
+# Targets in i_block alone, inline, and in a block.
+os.makedirs(os.path.join(root, "links"))
+for n in (1, 59, 60, 150, 500):
+    os.symlink("t" * n, os.path.join(root, "links", "l%d" % n))
 PY
 
 img=assets/inline.ext4
