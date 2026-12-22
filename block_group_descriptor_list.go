@@ -37,7 +37,10 @@ func NewBlockGroupDescriptorListWithReadSeeker(rs io.ReadSeeker, sb *Superblock)
 		log.Panicf("first meta block-group not valid: (%d)", sb.Data().SFirstMetaBg)
 	}
 
-	bgds := make([]*BlockGroupDescriptor, blockGroupsCount)
+	// The count is unchecked, so nothing is allocated from it: one past the end
+	// of the image ends in a read error. It isn't compared with the image's
+	// size, as a truncated image can still have all its descriptors.
+	bgds := make([]*BlockGroupDescriptor, 0)
 
 	for i := uint64(0); i < blockGroupsCount; i++ {
 		if i%perBlock == 0 {
@@ -50,7 +53,7 @@ func NewBlockGroupDescriptorListWithReadSeeker(rs io.ReadSeeker, sb *Superblock)
 		bgd, err := NewBlockGroupDescriptorWithReader(rs, sb)
 		log.PanicIf(err)
 
-		bgds[i] = bgd
+		bgds = append(bgds, bgd)
 	}
 
 	bgdl = &BlockGroupDescriptorList{

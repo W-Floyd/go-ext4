@@ -308,6 +308,13 @@ func NewSuperblockWithReader(rs io.ReadSeeker) (sb *Superblock, err error) {
 		log.Panicf("encrypted filesystems not supported")
 	}
 
+	// BlockGroupCount depends on these.
+	if sbd.SBlocksPerGroup == 0 {
+		log.Panicf("blocks-per-group is zero")
+	} else if sb.BlockCount() < uint64(sbd.SFirstDataBlock) {
+		log.Panicf("block count (%d) is less than the first data block (%d)", sb.BlockCount(), sbd.SFirstDataBlock)
+	}
+
 	// SbFeatureIncompatRecover: Ignoring because it presumably doesn't matter
 	// when not writing.
 
@@ -407,14 +414,14 @@ func (sb *Superblock) BlockGroupCount() (blockGroups uint64) {
 	// dropped it, so an inode in that group indexed past the descriptor list.
 	perGroup := uint64(sb.data.SBlocksPerGroup)
 	blocks := sb.BlockCount() - uint64(sb.data.SFirstDataBlock)
-	blockGroups = (blocks + perGroup - 1) / perGroup
 
 	// If we have less than one block-group's worth of blocks.
-	if blockGroups == 0 {
-		blockGroups = 1
+	if blocks == 0 {
+		return 1
 	}
 
-	return blockGroups
+	// Not (blocks + perGroup - 1) / perGroup, which a corrupt count overflows.
+	return (blocks-1)/perGroup + 1
 }
 
 // blockGroupDescriptorSize is 32 bytes without the 64bit feature, s_desc_size
