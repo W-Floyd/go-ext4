@@ -3,8 +3,6 @@ package jbd2
 import (
 	"fmt"
 	"io"
-
-	"github.com/dsoprea/go-logging"
 )
 
 func DumpBytes(data []byte) {
@@ -16,19 +14,15 @@ func DumpBytes(data []byte) {
 	fmt.Printf("\n")
 }
 
-func ReadExactly(r io.Reader, buffer []byte) (err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
-		}
-	}()
+func ReadExactly(r io.Reader, buffer []byte) error {
+	_, err := io.ReadFull(r, buffer)
+	return err
+}
 
-	for offset := 0; offset < len(buffer); {
-		n, err := r.Read(buffer[offset:])
-		log.PanicIf(err)
-
-		offset += n
+// noEOF keeps a journal cut short from passing for one that has ended.
+func noEOF(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
 	}
-
-	return nil
+	return err
 }

@@ -4,7 +4,7 @@
 # directory into its xattr nor makes the root inline, so both are converted from
 # blocks here: each directory's records are repacked into the inode. e2fsck -fn
 # then checks the result. Linux won't mount it, as it refuses any root with an
-# i_blocks of 0; "debugfs -w -R 'sif / blocks 2'" on a copy gets past that. Contents must match inline_test.go.
+# i_blocks of 0; "debugfs -w -R 'sif / blocks 2'" on a copy gets past that. Contents must match ext4_test.go.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"

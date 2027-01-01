@@ -1,408 +1,251 @@
 package ext4
 
 import (
-	"bytes"
-	"fmt"
-	"io"
-	"math"
-
 	"encoding/binary"
-
-	"github.com/dsoprea/go-logging"
+	"fmt"
 )
+
+// Extent is a run of bytes in the image. One with an Off of -1 is in no image
+// byte, and reads as zeros: a hole, or allocated but never written.
+type Extent struct{ Off, Len int64 }
 
 const (
-	ExtentMagic            = uint16(0xf30A)
-	ExtentHeaderSize       = 12
-	ExtentIndexAndLeafSize = 12
+	extentMagic     = 0xF30A
+	extentEntrySize = 12 // of the header, an index and a leaf alike
+	maxExtentDepth  = 5
+	maxWrittenLen   = 1 << 15
+	directBlocks    = 12
 )
 
-type ExtentHeaderNode struct {
-	EhMagic      uint16 /* probably will support different formats */
-	EhEntryCount uint16 /* number of valid entries */
-	EhMax        uint16 /* capacity of store in entries */
-	EhDepth      uint16 /* has tree real underlying blocks? */
-	EhGeneration uint32 /* generation of the tree */
-}
-
-func (eh *ExtentHeaderNode) String() string {
-	return fmt.Sprintf("ExtentHeaderNode<ENTRIES=(%d) MAX=(%d) DEPTH=(%d)>", eh.EhEntryCount, eh.EhMax, eh.EhDepth)
-}
-
-type ExtentIndexNode struct {
-	EiLogicalBlock        uint32 /* index covers logical blocks from 'block' */
-	EiLeafPhysicalBlockLo uint32 /* pointer to the physical block of the next level. leaf or next index could be there */
-	EiLeafPhysicalBlockHi uint16 /* high 16 bits of physical block */
-	EiUnused              uint16
-}
-
-func (ein *ExtentIndexNode) LeafPhysicalBlock() uint64 {
-	return (uint64(ein.EiLeafPhysicalBlockHi) << 32) | uint64(ein.EiLeafPhysicalBlockLo)
-}
-
-func (ein *ExtentIndexNode) String() string {
-	return fmt.Sprintf("ExtentIndexNode<FILE-LBLOCK=(%d) LEAF-PBLOCK=(%d)>", ein.EiLogicalBlock, ein.LeafPhysicalBlock())
-}
-
-type ExtentLeafNode struct {
-	EeFirstLogicalBlock    uint32 /* first logical block extent covers */
-	EeLogicalBlockCount    uint16 /* number of blocks covered by extent */
-	EeStartPhysicalBlockHi uint16 /* high 16 bits of physical block */
-	EeStartPhysicalBlockLo uint32 /* low 32 bits of physical block */
-}
-
-func (eln *ExtentLeafNode) StartPhysicalBlock() uint64 {
-	return (uint64(eln.EeStartPhysicalBlockHi) << 32) | uint64(eln.EeStartPhysicalBlockLo)
-}
-
-// Length is how many blocks the extent covers, and whether they are unwritten
-// (preallocated, reading as zeros): ee_len up to 32768 is a written extent of
-// that many blocks, above it an unwritten one of ee_len-32768, as the kernel's
-// ext4_ext_get_actual_len reads it.
-func (eln *ExtentLeafNode) Length() (blocks uint64, unwritten bool) {
-	if eln == nil {
-		return 0, false
-	}
-	n := uint64(eln.EeLogicalBlockCount)
-	if n > 1<<15 {
-		return n - 1<<15, true
-	}
-	return n, false
-}
-
-func (eln *ExtentLeafNode) String() string {
-	return fmt.Sprintf("ExtentLeafNode<FIRST-LBLOCK=(%d) LBLOCK-COUNT=(%d) START-PBLOCK=(%d)>", eln.EeFirstLogicalBlock, eln.EeLogicalBlockCount, eln.StartPhysicalBlock())
-}
-
-const (
-	Ext4ExtentChecksumTailSize = 4
-)
-
-type ExtentTail struct {
-	EbChecksum uint32
-}
-
-type ExtentNavigator struct {
-	rs    io.ReadSeeker
-	inode *Inode
-}
-
-func NewExtentNavigatorWithReadSeeker(rs io.ReadSeeker, inode *Inode) *ExtentNavigator {
-	return &ExtentNavigator{
-		rs:    rs,
-		inode: inode,
-	}
-}
-
-// Read returns the inode data from the given offset to the end of the logical
-// block that it's found in, or to the end of the data if the inode
-// itself holds it: inline data, or a short symlink's target.
+// Extents are where the file's bytes lie in the image, in file order, those next
+// to each other merged. They add up to Size: the unused rest of the last block is
+// left out.
 //
-// "logical", meaning that (0) refers to the first block of this inode's data.
-func (en *ExtentNavigator) Read(offset uint64) (data []byte, err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
-		}
-	}()
-
-	if en.inode.Flag(InodeFlagInlineData) || en.inode.isFastSymlink() {
-		var data []byte
-		if en.inode.isFastSymlink() {
-			data = append(data, en.inode.data.IBlock[:en.inode.Size()]...)
-		} else {
-			data, err = en.inode.InlineData()
-			log.PanicIf(err)
-		}
-
-		if offset > uint64(len(data)) {
-			log.Panicf("offset (%d) is past the data in the inode (%d)", offset, len(data))
-		}
-
-		return data[offset:], nil
+// Blocks allocated but unwritten are not told apart from a hole, and those past
+// Size are not reported: whatever the image holds there is not the file's
+// content.
+//
+// Those of an Inline file are the bytes of its inode that hold it, so they are
+// not aligned to blocks: up to 60 in i_block, and the rest in an xattr.
+func (f *File) Extents() ([]Extent, error) {
+	l := layout{f: f}
+	if err := l.fill(); err != nil {
+		return nil, fmt.Errorf("inode %d: %w", f.Inode, err)
 	}
-
-	sb := en.inode.BlockGroupDescriptor().Superblock()
-
-	blockSize := uint64(sb.BlockSize())
-	lBlockNumber := offset / blockSize
-	pBlockOffset := offset % blockSize
-
-	pBlockNumber, hole, err := en.PhysicalBlock(lBlockNumber)
-	log.PanicIf(err)
-
-	// If the inode's data stops mid-block, take just that amount.
-	dataLength := uint64(math.Min(float64(en.inode.Size()-offset), float64(blockSize-pBlockOffset)))
-
-	// A sparse file leaves some logical blocks unmapped by any extent; those
-	// blocks read as zeros. The upstream code assumed a mapping always exists and
-	// nil-dereferenced (or underflowed) on such a hole, which is why fragmented
-	// files like the modem's segment dumps failed.
-	if hole {
-		return make([]byte, dataLength), nil
-	}
-
-	// We'll return whichever data we got between the offset and the end of
-	// that immediate physical block.
-	rawPBlockData, err := sb.ReadPhysicalBlock(pBlockNumber, blockSize)
-	log.PanicIf(err)
-
-	return rawPBlockData[pBlockOffset : pBlockOffset+dataLength], nil
+	return l.extents, nil
 }
 
-// PhysicalBlock returns the image block holding logical block `lBlock` of the
-// inode's data, or hole=true if the block is unmapped (it reads as zeros).
-// Unwritten extents are reported as mapped, matching Read.
-func (en *ExtentNavigator) PhysicalBlock(lBlock uint64) (pBlock uint64, hole bool, err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
-		}
-	}()
+// layout gathers a file's extents.
+type layout struct {
+	f       *File
+	blocks  uint64 // that Size covers
+	pos     int64  // file offset that extents reach
+	extents []Extent
 
-	// IBlock holds file bytes here, not a block map.
-	if en.inode.Flag(InodeFlagInlineData) {
-		log.Panicf("inode has inline data; no block mapping")
-	} else if en.inode.isFastSymlink() {
-		log.Panicf("symlink's target is in its inode; no block mapping")
+	next uint64          // first logical block no node has covered yet
+	seen map[uint64]bool // blocks of the map itself, to end a cycle
+}
+
+func (l *layout) add(e Extent) {
+	l.pos += e.Len
+	if n := len(l.extents); n > 0 && e.Off >= 0 {
+		if last := &l.extents[n-1]; last.Off >= 0 && last.Off+last.Len == e.Off {
+			last.Len += e.Len
+			return
+		}
+	}
+	l.extents = append(l.extents, e)
+}
+
+func (l *layout) fill() error {
+	f := l.f
+	if f.Inline {
+		return l.inline()
+	}
+	if f.Size == 0 {
+		return nil // whatever i_block holds: a device number, or no extent header
+	}
+	switch f.Mode & modeFormat {
+	case modeRegular, modeDir, modeSymlink:
+	default:
+		return corrupt("size %d with mode %#o", f.Size, f.Mode)
 	}
 
-	iblock := en.inode.Data().IBlock[:]
-
-	if en.inode.Flag(InodeFlagExtents) {
-		pBlock, hole, err = en.parseHeader(iblock, lBlock, false)
+	l.blocks = uint64((f.Size-1)/f.fs.blockSize) + 1
+	l.seen = map[uint64]bool{}
+	var err error
+	if f.flags&flagExtents != 0 {
+		err = l.extentNode(f.iblock[:], -1, 1<<32)
 	} else {
-		pBlock, hole, err = en.indirectBlock(iblock, lBlock)
+		err = l.blockMap()
 	}
-	log.PanicIf(err)
-
-	return pBlock, hole, nil
+	if err != nil {
+		return err
+	}
+	if l.pos < f.Size {
+		l.add(Extent{-1, f.Size - l.pos})
+	}
+	return nil
 }
 
-// BlockRun maps Count logical blocks starting at Logical to the image blocks
-// starting at Physical.
-type BlockRun struct {
-	Logical, Physical, Count uint64
+func (l *layout) inline() error {
+	f := l.f
+	if n := min(f.Size, iblockSize); n > 0 {
+		l.add(Extent{f.off + iblockOffset, n})
+	}
+	if f.flags&flagInlineData == 0 {
+		return nil
+	}
+	_, value, err := f.inlineXattr()
+	if err != nil {
+		return err
+	}
+	rest := f.Size - l.pos
+	if rest > value.Len {
+		return corrupt("size %d is more than its inline data, %d", f.Size, l.pos+value.Len)
+	}
+	if rest > 0 {
+		l.add(Extent{value.Off, rest})
+	}
+	return nil
 }
 
-// BlockRuns returns the inode's mapped blocks within its size, in logical
-// order, merging blocks contiguous both logically and physically. Holes are
-// omitted.
-func (en *ExtentNavigator) BlockRuns() (runs []BlockRun, err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
+// mapped adds n blocks of the image from phys as the file's blocks from logical.
+func (l *layout) mapped(logical, phys, n uint64) error {
+	fs := l.f.fs
+	// The first data block holds the superblock, or is the boot block before it.
+	if phys <= fs.firstDataBlock || phys >= fs.blockCount || n > fs.blockCount-phys {
+		return corrupt("blocks %d+%d are outside the filesystem", phys, n)
+	}
+	n = min(n, l.blocks-logical)
+	start := int64(logical) * fs.blockSize
+	size := min(int64(n)*fs.blockSize, l.f.Size-start)
+	off, err := fs.blockOffset(phys, size)
+	if err != nil {
+		return err
+	}
+	if start > l.pos {
+		l.add(Extent{-1, start - l.pos})
+	}
+	l.add(Extent{off, size})
+	return nil
+}
+
+// node reads a block of the map itself. Meeting one twice is a cycle, or takes
+// exponential time.
+func (l *layout) node(block uint64) ([]byte, error) {
+	if l.seen[block] {
+		return nil, corrupt("block %d is in the file's map more than once", block)
+	}
+	l.seen[block] = true
+	b := make([]byte, l.f.fs.blockSize)
+	return b, l.f.fs.readBlock(b, block)
+}
+
+// extentNode adds what a node of the extent tree covers. Its depth must be depth,
+// unless that is negative, for the root; end is the first logical block of the
+// node after it. The checks are the kernel's __ext4_ext_check, and that no two
+// nodes overlap.
+func (l *layout) extentNode(b []byte, depth int, end uint64) error {
+	le := binary.LittleEndian
+	entries, limit, d := int(le.Uint16(b[2:])), int(le.Uint16(b[4:])), int(le.Uint16(b[6:]))
+	switch {
+	case le.Uint16(b) != extentMagic:
+		return corrupt("extent magic %#x", le.Uint16(b))
+	case d > maxExtentDepth || depth >= 0 && d != depth:
+		return corrupt("extent depth %d", d)
+	case limit == 0 || limit > len(b)/extentEntrySize-1 || entries > limit || entries == 0 && d > 0:
+		return corrupt("extent node of %d entries out of %d", entries, limit)
+	}
+	b = b[extentEntrySize:]
+
+	for i := range entries {
+		e := b[i*extentEntrySize:]
+		first := uint64(le.Uint32(e))
+		if first < l.next || first >= end {
+			return corrupt("extent at logical block %d is out of order", first)
 		}
-	}()
+		if first >= l.blocks {
+			return nil
+		}
+		l.next = first
 
-	blockSize := uint64(en.inode.BlockGroupDescriptor().Superblock().BlockSize())
-	nBlocks := (en.inode.Size() + blockSize - 1) / blockSize
-
-	runs = make([]BlockRun, 0)
-	for lBlock := uint64(0); lBlock < nBlocks; lBlock++ {
-		pBlock, hole, err := en.PhysicalBlock(lBlock)
-		log.PanicIf(err)
-
-		if hole {
+		if d > 0 {
+			childEnd := end
+			if i+1 < entries {
+				if childEnd = uint64(le.Uint32(e[extentEntrySize:])); childEnd <= first || childEnd > end {
+					return corrupt("extent index at logical block %d is out of order", childEnd)
+				}
+			}
+			child, err := l.node(uint64(le.Uint16(e[8:]))<<32 | uint64(le.Uint32(e[4:])))
+			if err != nil {
+				return err
+			}
+			if err := l.extentNode(child, d-1, childEnd); err != nil {
+				return err
+			}
 			continue
 		}
 
-		if n := len(runs); n > 0 {
-			last := &runs[n-1]
-			if last.Logical+last.Count == lBlock && last.Physical+last.Count == pBlock {
-				last.Count++
-				continue
-			}
+		n := uint64(le.Uint16(e[4:]))
+		unwritten := n > maxWrittenLen
+		if unwritten {
+			n -= maxWrittenLen
 		}
-
-		runs = append(runs, BlockRun{Logical: lBlock, Physical: pBlock, Count: 1})
+		if n == 0 || n > end-first {
+			return corrupt("extent at logical block %d is %d long", first, n)
+		}
+		l.next = first + n
+		if unwritten {
+			continue
+		}
+		if err := l.mapped(first, uint64(le.Uint16(e[6:]))<<32|uint64(le.Uint32(e[8:])), n); err != nil {
+			return err
+		}
 	}
-
-	return runs, nil
+	return nil
 }
 
-// parseHeader parses the extent header and then recursively processes the
-// array of index-nodes or array of leaf-nodes following it.
-//
-// `hasTailChecksum` will be true for any of the arrays of extent structs that
-// we read after the first. Those are located in the inode's IBlock data,
-// which is already covered by the inode checksum.
-func (en *ExtentNavigator) parseHeader(extentHeaderData []byte, lBlock uint64, hasTailChecksum bool) (dataPBlock uint64, hole bool, err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
+// blockMap reads the map of ext2 and ext3: i_block has 12 direct pointers, then a
+// single, a double and a triple indirect one. A zero pointer is a hole.
+func (l *layout) blockMap() error {
+	ptr := func(i int) uint64 { return uint64(binary.LittleEndian.Uint32(l.f.iblock[i*4:])) }
+	for i := range directBlocks {
+		if err := l.indirect(ptr(i), uint64(i), 1); err != nil {
+			return err
 		}
-	}()
-
-	b := bytes.NewBuffer(extentHeaderData)
-
-	// TODO(dustin): Pass this in as another argument and only parse if we receive a nil. Except for the first one, we'll otherwise double-parse every header struct.
-	eh := new(ExtentHeaderNode)
-
-	err = binary.Read(b, binary.LittleEndian, eh)
-	log.PanicIf(err)
-
-	if eh.EhMagic != ExtentMagic {
-		log.Panicf("extent-header magic-bytes not correct: (%04x)", eh.EhMagic)
 	}
-
-	if eh.EhDepth == 0 {
-		// Our nodes are leaf nodes.
-
-		leafNodes := make([]ExtentLeafNode, eh.EhEntryCount)
-
-		err = binary.Read(b, binary.LittleEndian, &leafNodes)
-		log.PanicIf(err)
-
-		if hasTailChecksum == true {
-			et := new(ExtentTail)
-
-			err := binary.Read(b, binary.LittleEndian, et)
-			log.PanicIf(err)
-
-			// TODO(dustin): Finish implementing checksums.
-			et = et
+	logical, span := uint64(directBlocks), uint64(1)
+	for i := directBlocks; i < directBlocks+3; i++ {
+		span *= uint64(l.f.fs.blockSize / 4)
+		if err := l.indirect(ptr(i), logical, span); err != nil {
+			return err
 		}
-
-		// Find the leaf-extent that actually contains the logical block. An
-		// extent covers [first, first+count); a block matched by no extent is a
-		// hole (a sparse file) and reads as zeros, so report it as one rather
-		// than dereferencing a nil hit or underflowing the offset below.
-		var hit *ExtentLeafNode
-		for i, eln := range leafNodes {
-			first := uint64(eln.EeFirstLogicalBlock)
-			count, _ := eln.Length()
-			if lBlock >= first && lBlock < first+count {
-				hit = &leafNodes[i]
-				break
-			}
-		}
-		if _, unwritten := hit.Length(); hit == nil || unwritten {
-			return 0, true, nil // hole; an unwritten extent reads as zeros too
-		}
-		blockExtOffset := lBlock - uint64(hit.EeFirstLogicalBlock)
-		pBlock := hit.StartPhysicalBlock() + blockExtOffset
-
-		return pBlock, false, nil
-	} else {
-		// Our nodes are interior/index nodes.
-
-		indexNodes := make([]ExtentIndexNode, eh.EhEntryCount)
-
-		err = binary.Read(b, binary.LittleEndian, &indexNodes)
-		log.PanicIf(err)
-
-		if hasTailChecksum == true {
-			et := new(ExtentTail)
-
-			err := binary.Read(b, binary.LittleEndian, et)
-			log.PanicIf(err)
-
-			// TODO(dustin): Finish implementing checksums.
-			et = et
-		}
-
-		var hit *ExtentIndexNode
-		for i, ein := range indexNodes {
-			if uint64(ein.EiLogicalBlock) <= lBlock {
-				hit = &indexNodes[i]
-			} else {
-				break
-			}
-		}
-
-		if hit == nil {
-			// The requested block precedes every index node — a hole at the front
-			// of a sparse file.
-			return 0, true, nil
-		}
-
-		pBlock := hit.LeafPhysicalBlock()
-
-		// TODO(dustin): Refactor this to prevent reparsing the data in the next recursion when we're already parsing it here.
-
-		// Do a preliminary read of the header to establish how much data we
-		// really need.
-
-		sb := en.inode.BlockGroupDescriptor().Superblock()
-
-		data, err := sb.ReadPhysicalBlock(pBlock, uint64(ExtentHeaderSize))
-		log.PanicIf(err)
-
-		nonleafHeaderBuffer := bytes.NewBuffer(data)
-
-		nextEh := new(ExtentHeaderNode)
-
-		err = binary.Read(nonleafHeaderBuffer, binary.LittleEndian, nextEh)
-		log.PanicIf(err)
-
-		// Now, read the full data for our child extents.
-
-		childExtentsLength := ExtentHeaderSize + ExtentIndexAndLeafSize*nextEh.EhEntryCount + Ext4ExtentChecksumTailSize
-
-		childExtentData, err := sb.ReadPhysicalBlock(pBlock, uint64(childExtentsLength))
-		log.PanicIf(err)
-
-		dataPBlock, hole, err = en.parseHeader(childExtentData, lBlock, true)
-		log.PanicIf(err)
-
-		return dataPBlock, hole, nil
+		logical += span
 	}
+	if l.blocks > logical {
+		return corrupt("size %d is more than a block map reaches", l.f.Size)
+	}
+	return nil
 }
 
-// indirectBlock maps a logical block through the legacy (ext2/3) block map
-// used by inodes without the extents flag: IBlock holds 15 LE uint32 pointers,
-// 12 direct then single-, double- and triple-indirect. A zero pointer at any
-// level is a hole.
-func (en *ExtentNavigator) indirectBlock(iblock []byte, lBlock uint64) (dataPBlock uint64, hole bool, err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
+// indirect adds the span logical blocks under a pointer.
+func (l *layout) indirect(ptr, logical, span uint64) error {
+	if ptr == 0 || logical >= l.blocks {
+		return nil
+	}
+	if span == 1 {
+		return l.mapped(logical, ptr, 1)
+	}
+	b, err := l.node(ptr)
+	if err != nil {
+		return err
+	}
+	span /= uint64(l.f.fs.blockSize / 4)
+	for ; len(b) > 0 && logical < l.blocks; b, logical = b[4:], logical+span {
+		if err := l.indirect(uint64(binary.LittleEndian.Uint32(b)), logical, span); err != nil {
+			return err
 		}
-	}()
-
-	sb := en.inode.BlockGroupDescriptor().Superblock()
-	perBlock := uint64(sb.BlockSize()) / 4
-
-	ptr := func(b []byte, i uint64) uint64 {
-		return uint64(binary.LittleEndian.Uint32(b[i*4:]))
 	}
-
-	if lBlock < Ext4NdirBlocks {
-		pBlock := ptr(iblock, lBlock)
-		return pBlock, pBlock == 0, nil
-	}
-
-	// Per-level indices into the pointer blocks, most significant first.
-	var root uint64
-	var indices []uint64
-
-	rel := lBlock - Ext4NdirBlocks
-	switch {
-	case rel < perBlock:
-		root, indices = Ext4IndBlock, []uint64{rel}
-	case rel-perBlock < perBlock*perBlock:
-		rel -= perBlock
-		root, indices = Ext4DindBlock, []uint64{rel / perBlock, rel % perBlock}
-	default:
-		rel -= perBlock + perBlock*perBlock
-		if rel >= perBlock*perBlock*perBlock {
-			log.Panicf("logical block (%d) beyond triple-indirect range", lBlock)
-		}
-		root, indices = Ext4TindBlock, []uint64{rel / (perBlock * perBlock), (rel / perBlock) % perBlock, rel % perBlock}
-	}
-
-	pBlock := ptr(iblock, root)
-	for _, i := range indices {
-		if pBlock == 0 {
-			return 0, true, nil
-		}
-
-		data, err := sb.ReadPhysicalBlock(pBlock, (i+1)*4)
-		log.PanicIf(err)
-
-		pBlock = ptr(data, i)
-	}
-
-	return pBlock, pBlock == 0, nil
+	return nil
 }

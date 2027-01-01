@@ -2,7 +2,7 @@
 # Regenerates assets/metabg.ext4 (meta_bg). A 1024-byte block holds 16 64-byte
 # descriptors, so those of groups 16 and 17 are in group 16, not after the
 # superblock. With 8 inodes per group, the last files' inodes are in those
-# groups. Contents must match metabg_test.go.
+# groups. Contents must match ext4_test.go.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"

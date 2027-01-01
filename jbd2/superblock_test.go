@@ -3,31 +3,39 @@ package jbd2
 import (
 	"fmt"
 	"io"
-	"path"
+	"os"
 	"testing"
-
-	"github.com/W-Floyd/go-ext4"
-	"github.com/dsoprea/go-logging"
 )
 
+func panicIf(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// openJournal reads the journal inode of assets/journal.ext4, which debugfs says
+// is blocks 57, 60-73 and 395-1403.
+func openJournal() (*os.File, io.Reader, error) {
+	f, err := os.Open("assets/journal.ext4")
+	if err != nil {
+		return nil, nil, err
+	}
+	blocks := func(first, count int64) io.Reader { return io.NewSectionReader(f, first<<10, count<<10) }
+	return f, io.MultiReader(blocks(57, 1), blocks(60, 14), blocks(395, 1009)), nil
+}
+
 func TestNewJournalSuperblock_NextBlock(t *testing.T) {
-	filepath := path.Join(assetsPath, "journal.ext4")
-
-	f, inode, err := GetJournalInode(filepath)
-	log.PanicIf(err)
-
-	// Read the journal data.
-
-	en := ext4.NewExtentNavigatorWithReadSeeker(f, inode)
-	ir := ext4.NewInodeReader(en)
+	f, ir, err := openJournal()
+	panicIf(err)
+	defer f.Close()
 
 	jsb, err := NewJournalSuperblock(ir)
-	log.PanicIf(err)
+	panicIf(err)
 
 	// Check first block.
 
 	jb, err := jsb.NextBlock(ir)
-	log.PanicIf(err)
+	panicIf(err)
 
 	if jb.Type() != BtDescriptor {
 		t.Fatalf("Expected descriptor for first block.")
@@ -50,7 +58,7 @@ func TestNewJournalSuperblock_NextBlock(t *testing.T) {
 	// Check second block.
 
 	jb, err = jsb.NextBlock(ir)
-	log.PanicIf(err)
+	panicIf(err)
 
 	if jb.Type() != BtBlockCommitRecord {
 		t.Fatalf("Expected commit-block for second block.")
@@ -61,7 +69,7 @@ func TestNewJournalSuperblock_NextBlock(t *testing.T) {
 	// Check third block.
 
 	jb, err = jsb.NextBlock(ir)
-	log.PanicIf(err)
+	panicIf(err)
 
 	if jb.Type() != BtDescriptor {
 		t.Fatalf("Expected descriptor for third block.")
@@ -75,21 +83,17 @@ func TestNewJournalSuperblock_NextBlock(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected EOF for no more journal blocks")
 	} else if err != io.EOF {
-		log.Panic(err)
+		panic(err)
 	}
 }
 
 func ExampleJournalSuperblock_NextBlock_blocks() {
-	filepath := path.Join(assetsPath, "journal.ext4")
-
-	f, inode, err := GetJournalInode(filepath)
-	log.PanicIf(err)
-
-	en := ext4.NewExtentNavigatorWithReadSeeker(f, inode)
-	ir := ext4.NewInodeReader(en)
+	f, ir, err := openJournal()
+	panicIf(err)
+	defer f.Close()
 
 	jsb, err := NewJournalSuperblock(ir)
-	log.PanicIf(err)
+	panicIf(err)
 
 	for {
 		jb, err := jsb.NextBlock(ir)
@@ -98,7 +102,7 @@ func ExampleJournalSuperblock_NextBlock_blocks() {
 				break
 			}
 
-			log.Panic(err)
+			panic(err)
 		}
 
 		fmt.Printf("%s\n", jb)
@@ -112,16 +116,12 @@ func ExampleJournalSuperblock_NextBlock_blocks() {
 }
 
 func ExampleJournalSuperblock_NextBlock_descriptors() {
-	filepath := path.Join(assetsPath, "journal.ext4")
-
-	f, inode, err := GetJournalInode(filepath)
-	log.PanicIf(err)
-
-	en := ext4.NewExtentNavigatorWithReadSeeker(f, inode)
-	ir := ext4.NewInodeReader(en)
+	f, ir, err := openJournal()
+	panicIf(err)
+	defer f.Close()
 
 	jsb, err := NewJournalSuperblock(ir)
-	log.PanicIf(err)
+	panicIf(err)
 
 	for {
 		jb, err := jsb.NextBlock(ir)
@@ -130,7 +130,7 @@ func ExampleJournalSuperblock_NextBlock_descriptors() {
 				break
 			}
 
-			log.Panic(err)
+			panic(err)
 		}
 
 		if jb.Type() != BtDescriptor {

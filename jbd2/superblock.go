@@ -6,8 +6,6 @@ import (
 	"io"
 
 	"encoding/binary"
-
-	"github.com/dsoprea/go-logging"
 )
 
 const (
@@ -160,21 +158,19 @@ type JournalSuperblock struct {
 }
 
 func NewJournalSuperblock(r io.Reader) (jsb *JournalSuperblock, err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
-		}
-	}()
-
 	jsbd := new(JournalSuperblockData)
 
 	err = binary.Read(r, binary.BigEndian, jsbd)
-	log.PanicIf(err)
+	if err != nil {
+		return nil, err
+	}
 
 	if jsbd.SHeader.HMagic != JournalBlockHeaderMagicBytes {
-		log.Panicf("journal header magic-bytes not correct: %08x", jsbd.SHeader.HMagic)
+		return nil, fmt.Errorf("jbd2: journal header magic-bytes not correct: %08x", jsbd.SHeader.HMagic)
 	} else if jsbd.SHeader.HBlocktype != BtJournalSuperblockV2 {
-		log.Panicf("only superblock V2 supported")
+		return nil, fmt.Errorf("jbd2: only superblock V2 supported")
+	} else if jsbd.SBlocksize < 1024 || jsbd.SBlocksize > 1<<16 {
+		return nil, fmt.Errorf("jbd2: block size not valid: (%d)", jsbd.SBlocksize)
 	}
 
 	jsb = &JournalSuperblock{
@@ -182,15 +178,15 @@ func NewJournalSuperblock(r io.Reader) (jsb *JournalSuperblock, err error) {
 	}
 
 	if jsb.HasIncompatibleFeature(JsbFeatureIncompatRevoke) == true {
-		log.Panicf("revoke feature not supported")
+		return nil, fmt.Errorf("jbd2: revoke feature not supported")
 	} else if jsb.HasIncompatibleFeature(JsbFeatureIncompat64bit) == true {
-		log.Panicf("64-bit feature not supported")
+		return nil, fmt.Errorf("jbd2: 64-bit feature not supported")
 	} else if jsb.HasIncompatibleFeature(JsbFeatureIncompatAsyncCommit) == true {
-		log.Panicf("async-commit feature not supported")
+		return nil, fmt.Errorf("jbd2: async-commit feature not supported")
 	} else if jsb.HasIncompatibleFeature(JsbFeatureIncompatCsumV2) == true {
-		log.Panicf("csum V2 feature not supported")
+		return nil, fmt.Errorf("jbd2: csum V2 feature not supported")
 	} else if jsb.HasIncompatibleFeature(JsbFeatureIncompatCsumV3) == true {
-		log.Panicf("csum V3 feature not supported")
+		return nil, fmt.Errorf("jbd2: csum V3 feature not supported")
 	}
 
 	return jsb, nil
@@ -270,12 +266,6 @@ type JournalBlock interface {
 }
 
 func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error) {
-	defer func() {
-		if state := recover(); state != nil {
-			err = log.Wrap(state.(error))
-		}
-	}()
-
 	// Find the next populated block. We've observed sparsity with the populated
 	// ones.
 
@@ -288,13 +278,17 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 	jh := new(JournalHeader)
 
 	err = binary.Read(r, binary.BigEndian, jh)
-	log.PanicIf(err)
+	if err != nil {
+		return nil, noEOF(err)
+	}
 
 	remainingBytes := blockSize - JournalHeaderSize
 	buffer := make([]byte, remainingBytes)
 
 	err = ReadExactly(r, buffer)
-	log.PanicIf(err)
+	if err != nil {
+		return nil, noEOF(err)
+	}
 
 	jsb.currentBlock++
 
@@ -304,10 +298,9 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 		// good. Therefore, we're just going to iterate until the magic-bytes
 		// are no longer correct.
 
-		// log.Panicf("next block header magic-bytes not correct: %08x", jh.HMagic)
 		return nil, io.EOF
 	} else if jh.HBlocktype == BtJournalSuperblockV1 || jh.HBlocktype == BtJournalSuperblockV2 {
-		log.Panicf("encountered more than one journal superblock")
+		return nil, fmt.Errorf("jbd2: encountered more than one journal superblock")
 	}
 
 	remainingReader := bytes.NewBuffer(buffer)
@@ -324,19 +317,27 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 			jbtnc3 := JournalBlockTag32NoCsumV3{}
 
 			err = binary.Read(remainingReader, binary.BigEndian, &jbtnc3.TBlocknr)
-			log.PanicIf(err)
+			if err != nil {
+				return nil, noEOF(err)
+			}
 
 			err = binary.Read(remainingReader, binary.BigEndian, &jbtnc3.TChecksum)
-			log.PanicIf(err)
+			if err != nil {
+				return nil, noEOF(err)
+			}
 
 			err = binary.Read(remainingReader, binary.BigEndian, &jbtnc3.TFlags)
-			log.PanicIf(err)
+			if err != nil {
+				return nil, noEOF(err)
+			}
 
 			remainingBytes -= 8
 
 			if (jbtnc3.TFlags & JbtfSameUuidAsPrevious) == 0 {
 				err = binary.Read(remainingReader, binary.BigEndian, &jbtnc3.Uuid)
-				log.PanicIf(err)
+				if err != nil {
+					return nil, noEOF(err)
+				}
 
 				remainingBytes -= 4
 			}
@@ -354,7 +355,7 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 		}
 
 		if hasLast == false {
-			log.Panicf("journal descriptor tag blocks not terminated")
+			return nil, fmt.Errorf("jbd2: journal descriptor tag blocks not terminated")
 		}
 
 		// The next block will have the actual data.
@@ -362,7 +363,9 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 		transactionData := make([]byte, blockSize)
 
 		err = ReadExactly(r, transactionData)
-		log.PanicIf(err)
+		if err != nil {
+			return nil, noEOF(err)
+		}
 
 		jdb.SetTransactionData(transactionData)
 
@@ -371,7 +374,9 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 		jcbd := new(JournalCommitBlockData)
 
 		err := binary.Read(remainingReader, binary.BigEndian, jcbd)
-		log.PanicIf(err)
+		if err != nil {
+			return nil, noEOF(err)
+		}
 
 		jcb := &JournalCommitBlock{
 			data: jcbd,
@@ -384,7 +389,9 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 		jrbd := new(JournalRevokeBlock32Data)
 
 		err := binary.Read(remainingReader, binary.BigEndian, jrbd)
-		log.PanicIf(err)
+		if err != nil {
+			return nil, noEOF(err)
+		}
 
 		jrb := &JournalRevokeBlock{
 			data: jrbd,
@@ -395,6 +402,5 @@ func (jsb *JournalSuperblock) NextBlock(r io.Reader) (jb JournalBlock, err error
 		return jrb, nil
 	}
 
-	log.Panicf("block-type (%d) not handled", jh.HBlocktype)
-	return nil, nil
+	return nil, fmt.Errorf("jbd2: block-type (%d) not handled", jh.HBlocktype)
 }

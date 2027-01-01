@@ -5,7 +5,7 @@
 # group leaves a partial last group, and -N 256 puts later inodes in it.
 # e2fsck -D turns many/ into a hash-tree directory. Without flex_bg, as Android
 # images are built, each group's inode table sits in that group. Contents must
-# match blockmap_test.go.
+# match ext4_test.go.
 set -eu
 cd "$(dirname "$0")/.."
 stage=$(mktemp -d)
