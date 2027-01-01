@@ -75,7 +75,7 @@ func TestExternalCreate(t *testing.T) {
 		case "2048":
 			o.BlockSize, o.Journal = 2048, NoJournal
 		case "zeroed":
-			o.Zeroed = true
+			o.Zeroed, o.Sparse = true, true
 		}
 		f, err := os.Create(filepath.Join(dir, name))
 		if err != nil {
@@ -84,6 +84,7 @@ func TestExternalCreate(t *testing.T) {
 		files := fs.FS(tree)
 		if name == "copied" {
 			from := make(dirty, 64<<20)
+			o.Sparse = true
 			if err := Create(from, 64<<20, tree, o); err != nil {
 				t.Fatal(err)
 			}
@@ -94,7 +95,7 @@ func TestExternalCreate(t *testing.T) {
 			if files, err = v.Files(); err != nil {
 				t.Fatal(err)
 			}
-			o.Attributes = nil
+			o.Attributes, o.Sparse = nil, false
 		}
 		if err := Create(f, size, files, o); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -150,6 +151,10 @@ for v in *; do
 	mkdir "$m/made by Linux"
 	head -c 30000000 /dev/urandom > "$m/made by Linux/and filled"
 	for i in $(seq 2000); do : > "$m/dir/another $i"; done
+	case $v in zeroed|copied) blocks=32;; 1024|large-1024) blocks=6146;; 2048) blocks=6148;; *) blocks=6152;; esac
+	[ $(stat -c %b $m/holes) = $blocks ]
+	printf filled | dd of=$m/holes bs=1 seek=500000 conv=notrunc status=none
+	printf more | dd of=$m/holes bs=1 seek=5000000 conv=notrunc status=none
 	setfattr -n user.long -v shorter $m/empty
 	setfattr -x user.zz $m/empty
 	setfattr -n user.new -v "$(head -c 500 /dev/zero | tr '\0' n)" $m/exact
@@ -164,6 +169,7 @@ for v in *; do
 	resize2fs $v
 	e2fsck -fn $v
 	mount -t ext4 -o loop $v $m
+	[ "$(tr -d '\0' < $m/holes)" = xxfilledxxmore ]
 	cmp $m/large.bin $m/dir/linked
 	[ "$(getfattr --only-values -n user.long $m/empty)" = shorter ]
 	getfacl -cn $m/secret | grep -q '^user:5:r--$'

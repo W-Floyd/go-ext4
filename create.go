@@ -1,6 +1,7 @@
 package ext4
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -36,6 +37,9 @@ type Options struct {
 	// but for its start, and nor, once it is mounted, does Linux clear in the background what is
 	// unused of the inode tables.
 	Zeroed bool
+	// Sparse makes holes of the blocks of a file that are only zeros, for which files are read twice.
+	// Those of [FS.Files] have the holes they had in any case, and no more.
+	Sparse bool
 	// Attributes, if set, may change what is kept of the file or directory at path, "." for the
 	// root.
 	Attributes func(path string, a *Attributes) error
@@ -104,7 +108,7 @@ var le = binary.LittleEndian
 //
 // Modes, symbolic links and times are kept, a file having the same for all its times. Owners,
 // extended attributes, devices' numbers and that files are linked are kept of what [FS.Files] gives,
-// and are otherwise for [Options.Attributes] to say. Holes are written as zeros. "lost+found" is made if files has none, and Attributes is not asked about
+// and are otherwise for [Options.Attributes] to say. "lost+found" is made if files has none, and Attributes is not asked about
 // it. That all fits is checked before w is written to; an error after that leaves it unusable.
 func Create(w io.WriterAt, size int64, files iofs.FS, o Options) error {
 	b := &builder{w: w, files: files, o: o, bs: o.BlockSize}
@@ -164,7 +168,9 @@ type inode struct {
 	data   []byte // of a directory or long symlink
 	parent *inode
 	names  []name
-	sparse bool // data is followed by what is zeros already
+	sparse bool  // data is followed by what is zeros already
+	parts  []run // of a file with holes, what is not one, in its own blocks
+	from   *File // whose holes parts leaves out
 
 	iblock [iblockSize]byte
 	flags  uint32
@@ -182,7 +188,10 @@ type name struct {
 }
 
 // run is count blocks from first.
-type run struct{ first, count int64 }
+type run struct {
+	first, count int64
+	logical      int64 // where in the file it is, once placed
+}
 
 // node is a block of an extent tree.
 type node struct {
@@ -366,6 +375,16 @@ func (b *builder) describe(n *inode, info iofs.FileInfo) error {
 		if n.size = info.Size(); n.size < 0 || n.size/512 > maxFileSectors {
 			return fmt.Errorf("%s: %d bytes are more than a file can have", n.path, n.size)
 		}
+		var err error
+		if f, ok := info.Sys().(*File); ok {
+			n.from = f
+			n.parts, err = b.dataOf(f)
+		} else if b.o.Sparse {
+			n.parts, err = b.nonzero(n)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", n.path, err)
+		}
 	case modeSymlink:
 		to, err := iofs.ReadLink(b.files, n.path)
 		if err != nil {
@@ -391,6 +410,60 @@ func (b *builder) describe(n *inode, info iofs.FileInfo) error {
 		}
 	}
 	return nil
+}
+
+// dataOf is the blocks that what is no hole of f is in, which may be smaller there.
+func (b *builder) dataOf(f *File) ([]run, error) {
+	extents, err := f.Extents()
+	if err != nil {
+		return nil, err
+	}
+	parts := []run{}
+	at := int64(0)
+	for _, e := range extents {
+		if e.Off >= 0 {
+			parts = addPart(parts, at/b.bs, (at+e.Len+b.bs-1)/b.bs)
+		}
+		at += e.Len
+	}
+	return parts, nil
+}
+
+// nonzero is the blocks of n that are not all zeros.
+func (b *builder) nonzero(n *inode) ([]run, error) {
+	f, err := b.files.Open(n.path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	parts := []run{}
+	buf, zero := make([]byte, min(zeroChunk, (n.size+b.bs-1)/b.bs*b.bs)), make([]byte, b.bs)
+	for at := int64(0); at < n.size; {
+		part := buf[:min(int64(len(buf)), n.size-at)]
+		if k, err := io.ReadFull(f, part); err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil, fmt.Errorf("it has %d bytes, not %d", at+int64(k), n.size)
+		} else if err != nil {
+			return nil, err
+		}
+		for block := range slices.Chunk(part, int(b.bs)) {
+			if !bytes.Equal(block, zero[:len(block)]) {
+				parts = addPart(parts, at/b.bs, at/b.bs+1)
+			}
+			at += int64(len(block))
+		}
+	}
+	return parts, nil
+}
+
+// addPart adds the blocks up to end, of which the first may be there already.
+func addPart(parts []run, first, end int64) []run {
+	if len(parts) > 0 {
+		if last := &parts[len(parts)-1]; first <= last.first+last.count {
+			last.count = end - last.first
+			return parts
+		}
+	}
+	return append(parts, run{first: first, count: end - first})
 }
 
 func rawMode(m iofs.FileMode) (uint16, error) {
@@ -571,7 +644,7 @@ func (b *builder) take(n int64) ([]run, error) {
 			b.current++
 			continue
 		}
-		out = append(out, run{g.start + g.used, k})
+		out = append(out, run{first: g.start + g.used, count: k})
 		g.used += k
 		n -= k
 	}
@@ -594,21 +667,30 @@ func (b *builder) place(n *inode) error {
 		return nil
 	}
 	n.flags = flagExtents
-	var err error
-	blocks := (n.size + b.bs - 1) / b.bs
-	n.blocks += blocks
-	if n.runs, err = b.take(blocks); err != nil {
-		return fmt.Errorf("%w: %s needs %d blocks more than there are", err, n.path, blocks)
+	parts := n.parts
+	if parts == nil {
+		parts = []run{{count: (n.size + b.bs - 1) / b.bs}}
+	}
+	for _, p := range parts {
+		runs, err := b.take(p.count)
+		if err != nil {
+			return fmt.Errorf("%w: %s needs %d blocks more than there are", err, n.path, p.count)
+		}
+		at := p.first
+		for _, r := range runs {
+			r.logical = at
+			at += r.count
+			n.runs = append(n.runs, r)
+		}
+		n.blocks += p.count
 	}
 	// No run is as long as an extent can be: a group has no more blocks, and its own tables.
 	entries := make([]byte, 0, len(n.runs)*extentSize)
-	logical := int64(0)
 	for _, r := range n.runs {
-		entries = le.AppendUint32(entries, uint32(logical))
+		entries = le.AppendUint32(entries, uint32(r.logical))
 		entries = le.AppendUint16(entries, uint16(r.count))
 		entries = le.AppendUint16(entries, 0)
 		entries = le.AppendUint32(entries, uint32(r.first))
-		logical += r.count
 	}
 	header := func(to []byte, entries []byte, most, depth int) {
 		le.PutUint16(to, 0xF30A)
@@ -868,24 +950,58 @@ func (b *builder) contents(n *inode) error {
 		return err
 	}
 	defer f.Close()
-	left := n.size
+	at := int64(0)
 	for _, r := range n.runs {
-		want := min(left, r.count*b.bs)
+		if err := n.skip(f, at, r.logical*b.bs); err != nil {
+			return err
+		}
+		at = r.logical * b.bs
+		want := min(n.size-at, r.count*b.bs)
 		k, err := io.Copy(io.NewOffsetWriter(b.w, r.first*b.bs), io.LimitReader(f, want))
 		if err != nil {
 			return err
 		}
-		if left -= k; k < want {
-			return fmt.Errorf("it has %d bytes, not %d", n.size-left, n.size)
+		if at += k; k < want {
+			return fmt.Errorf("it has %d bytes, not %d", at, n.size)
 		}
 		if err := b.zeros(r.first*b.bs+want, r.count*b.bs-want); err != nil {
 			return err
 		}
 	}
+	if err := n.skip(f, at, n.size); err != nil {
+		return err
+	}
 	if k, err := io.ReadFull(f, make([]byte, 1)); k > 0 {
 		return fmt.Errorf("it has more than %d bytes", n.size)
 	} else if err != io.EOF {
 		return err
+	}
+	return nil
+}
+
+// skip goes from at in f, which is n's content, past a hole that ends at to. What is there is read,
+// lest it be no hole, unless f is what the holes are of.
+func (n *inode) skip(f iofs.File, at, to int64) error {
+	if o, ok := f.(openFile); ok && n.from != nil && o.info.f.fs == n.from.fs && o.info.f.Inode == n.from.Inode {
+		_, err := o.Seek(to, io.SeekStart)
+		return err
+	}
+	if at == to {
+		return nil
+	}
+	buf := make([]byte, min(to-at, zeroChunk))
+	zero := make([]byte, len(buf))
+	for at < to {
+		part := buf[:min(int64(len(buf)), to-at)]
+		k, err := io.ReadFull(f, part)
+		switch at += int64(k); {
+		case err == io.EOF || err == io.ErrUnexpectedEOF:
+			return fmt.Errorf("it has %d bytes, not %d", at, n.size)
+		case err != nil:
+			return err
+		case !bytes.Equal(part, zero[:len(part)]):
+			return errors.New("it has something where it had a hole")
+		}
 	}
 	return nil
 }

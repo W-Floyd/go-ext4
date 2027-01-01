@@ -29,6 +29,15 @@ func mapFile(n int, seed byte) *fstest.MapFile {
 	return &fstest.MapFile{Data: b, Mode: 0o644, ModTime: when}
 }
 
+// holed is a file of zeros but for a byte at each of at.
+func holed(size int, at ...int) *fstest.MapFile {
+	f := &fstest.MapFile{Data: make([]byte, size), Mode: 0o644, ModTime: when}
+	for _, i := range at {
+		f.Data[i] = 'x'
+	}
+	return f
+}
+
 // sampleTree has a file of each type that fits no more than one way, sizes about a block's, and a
 // directory of many blocks.
 func sampleTree() fstest.MapFS {
@@ -41,6 +50,7 @@ func sampleTree() fstest.MapFS {
 		"exact":                             mapFile(4096, 3),
 		"over":                              mapFile(4097, 4),
 		"large.bin":                         mapFile(20<<20+1, 5),
+		"holes":                             holed(3<<20+5, 1, 8192, 1<<20, 2<<20+1),
 		"Ünïcödé 😀":                         mapFile(10, 6),
 		strings.Repeat("n", 255):            mapFile(1, 7),
 		"a:b*c?\\d ":                        mapFile(1, 8),
@@ -154,7 +164,7 @@ func TestCreate(t *testing.T) {
 	}{
 		{"one group", 64 << 20, sampleTree(), func(o *Options) {}, 16384},
 		{"blocks of 1024", 64 << 20, sampleTree(), func(o *Options) { o.BlockSize = 1024; o.Label = "sixteen of bytes" }, 65536},
-		{"blocks of 2048", 64 << 20, sampleTree(), func(o *Options) { o.BlockSize = 2048; o.Zeroed = true }, 32768},
+		{"blocks of 2048", 64 << 20, sampleTree(), func(o *Options) { o.BlockSize = 2048; o.Zeroed = true; o.Sparse = true }, 32768},
 		{"many inodes", 64 << 20, sampleTree(), func(o *Options) { o.Inodes = 30000 }, 16384},
 		{"few inodes", 64 << 20, sampleTree(), func(o *Options) { o.Inodes = 1 }, 16384},
 		{"two groups", 200 << 20, sampleTree(), func(o *Options) {}, 51200},
@@ -224,7 +234,7 @@ func TestCreate(t *testing.T) {
 					is = "large.bin"
 				}
 				checkAttributes(t, f, is)
-				if x, err := f.Extents(); err == nil && f.Size%v.BlockSize() != 0 && !f.Inline && len(x) > 0 {
+				if x, err := f.Extents(); err == nil && f.Size%v.BlockSize() != 0 && !f.Inline && len(x) > 0 && x[len(x)-1].Off >= 0 {
 					end, rest := x[len(x)-1].Off+x[len(x)-1].Len, v.BlockSize()-f.Size%v.BlockSize()
 					if !bytes.Equal(d[end:end+rest], make([]byte, rest)) {
 						t.Errorf("%s: what was there before is after its end", f.Path)
@@ -546,6 +556,242 @@ func TestCreateVast(t *testing.T) {
 	}
 	if _, err := r.ReadAt(b, vastSize-1); err != nil || b[0] != 1 {
 		t.Errorf("the last byte is %d, %v", b[0], err)
+	}
+}
+
+// TestHoles is of which blocks of a file are written: the first of each run in the file, and how many.
+func TestHoles(t *testing.T) {
+	var many []int
+	for i := range 1000 {
+		many = append(many, i*8192)
+	}
+	image := func(size int64, f *fstest.MapFile, o Options) *FS {
+		t.Helper()
+		d := make5A(size)
+		o.UUID = uuid
+		if err := Create(d, size, fstest.MapFS{"f": f}, o); err != nil {
+			t.Fatal(err)
+		}
+		v, err := Open(bytes.NewReader(d), size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, tt := range []struct {
+		name      string
+		file      *fstest.MapFile
+		sparse    bool
+		blockSize int64  // of the image it is copied from, or 0
+		want      string // in bytes
+		blocks    uint32 // with those of its extent tree
+	}{
+		{"not asked for", holed(20000, 0), false, 0, "0+20000", 5},
+		{"none", holed(8192, 0, 8191), true, 0, "0+8192", 2},
+		{"first", holed(12288, 4096, 8192), true, 0, "4096+8192", 2},
+		{"last", holed(12288, 4095), true, 0, "0+4096", 1},
+		{"between", holed(16384, 0, 12288), true, 0, "0+4096 12288+4096", 2},
+		{"the last of part of a block", holed(8193, 0), true, 0, "0+4096", 1},
+		{"up to part of a block", holed(8193, 8192), true, 0, "8192+1", 1},
+		{"all", holed(10000), true, 0, "", 0},
+		{"empty", holed(0), true, 0, "", 0},
+		{"past what is read at once", holed(3<<20, 1<<20-1, 1<<20, 2<<20), true, 0, "1044480+8192 2097152+4096", 3},
+		{"an extent tree", holed(1000*8192, many...), true, 0, "", 1003},
+		{"copied", holed(16384, 0, 12288), true, 4096, "0+4096 12288+4096", 2},
+		{"copied, of none", holed(16384), true, 4096, "", 0},
+		{"copied from smaller blocks", holed(20000, 1024, 3072, 9000, 17000), true, 1024, "0+4096 8192+4096 16384+3616", 3},
+		{"copied from smaller blocks to one after another", holed(12288, 3072, 4096+1024), true, 1024, "0+8192", 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v := image(64<<20, tt.file, Options{Sparse: tt.sparse, BlockSize: tt.blockSize})
+			if tt.blockSize != 0 {
+				files, err := v.Files()
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := make5A(64 << 20)
+				if err := Create(d, 64<<20, files, Options{UUID: uuid}); err != nil {
+					t.Fatal(err)
+				}
+				if v, err = Open(bytes.NewReader(d), 64<<20); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f, err := v.Lookup("f")
+			if err != nil {
+				t.Fatal(err)
+			}
+			extents, err := f.Extents()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			at := int64(0)
+			for _, e := range extents {
+				if e.Off >= 0 {
+					got = append(got, fmt.Sprintf("%d+%d", at, e.Len))
+				}
+				at += e.Len
+			}
+			if tt.name == "an extent tree" {
+				if len(got) != 1000 || got[999] != "8183808+4096" {
+					t.Errorf("%d runs", len(got))
+				}
+			} else if strings.Join(got, " ") != tt.want || int(le.Uint16(f.iblock[2:])) != len(got) {
+				t.Errorf("got %s in %d extents, want %s", got, le.Uint16(f.iblock[2:]), tt.want)
+			}
+			raw := make([]byte, 4)
+			if err := v.readAt(raw, f.off+0x1C); err != nil || le.Uint32(raw) != tt.blocks*8 {
+				t.Errorf("%d sectors, %v", le.Uint32(raw), err)
+			}
+			r, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, err := io.ReadAll(r); err != nil || !bytes.Equal(b, tt.file.Data) {
+				t.Errorf("its content differs, %v", err)
+			}
+		})
+	}
+
+	// One of far more than there is room for.
+	im := newImage(1024, 16, 256, defaultIncompat)
+	im.file(1<<40+5, flagExtents, extents(0, leaf(1<<30, 1, 12)))
+	im.fill(12, 'x')
+	v, err := im.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := v.Files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := make5A(1 << 20)
+	if err := Create(d, 1<<20, files, Options{UUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	if v, err = Open(bytes.NewReader(d), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	f, err := v.Lookup("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 6)
+	if _, err := r.ReadAt(b, 1<<40-1); err != nil || string(b) != "\x00xxxxx" {
+		t.Errorf("it ends in %q, %v", b, err)
+	}
+}
+
+// filled is files with something else in them than what their holes are of.
+type filled struct {
+	fs.ReadLinkFS
+	with *fstest.MapFile
+}
+
+func (f filled) ReadDir(p string) ([]fs.DirEntry, error) { return fs.ReadDir(f.ReadLinkFS, p) }
+
+func (f filled) Open(p string) (fs.File, error) {
+	if p == "f" {
+		return fstest.MapFS{"f": f.with}.Open(p)
+	}
+	return f.ReadLinkFS.Open(p)
+}
+
+// swapped has in "f" the content of another file.
+type swapped struct {
+	fs.ReadLinkFS
+	from fs.FS
+	path string
+}
+
+func (s swapped) ReadDir(p string) ([]fs.DirEntry, error) { return fs.ReadDir(s.ReadLinkFS, p) }
+
+func (s swapped) Open(p string) (fs.File, error) {
+	if p == "f" {
+		return s.from.Open(s.path)
+	}
+	return s.ReadLinkFS.Open(p)
+}
+
+// changing is a file that is another each time it is opened.
+type changing struct {
+	fstest.MapFS
+	then []*fstest.MapFile
+}
+
+func (c *changing) Open(p string) (fs.File, error) {
+	if p != "f" {
+		return c.MapFS.Open(p)
+	}
+	f := c.then[0]
+	c.then = c.then[1:]
+	return fstest.MapFS{"f": f}.Open(p)
+}
+
+func TestHolesFilled(t *testing.T) {
+	sparse := Options{UUID: uuid, Sparse: true}
+	d := make(dirty, 1<<20)
+	if err := Create(d, 1<<20, fstest.MapFS{"f": holed(16384, 0)}, sparse); err != nil {
+		t.Fatal(err)
+	}
+	v, err := Open(bytes.NewReader(d), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := v.Files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		with *fstest.MapFile
+		err  string
+	}{
+		{"with what was there", holed(16384, 0), ""},
+		{"with something else", holed(16384, 1), ""},
+		{"at a hole's start", holed(16384, 0, 4096), "f: it has something where it had a hole"},
+		{"at a hole's end", holed(16384, 0, 16383), "f: it has something where it had a hole"},
+		{"shorter", holed(16383, 0), "f: it has 16383 bytes, not 16384"},
+		{"longer", holed(16385, 0), "f: it has more than 16384 bytes"},
+	} {
+		for from, files := range map[string]fs.FS{
+			"image": filled{files.(fs.ReadLinkFS), tt.with},
+			"files": &changing{fstest.MapFS{"f": holed(16384, 0)}, []*fstest.MapFile{holed(16384, 0), tt.with}},
+		} {
+			err := Create(make(dirty, 1<<20), 1<<20, files, sparse)
+			if (err == nil) != (tt.err == "") || err != nil && !strings.Contains(err.Error(), tt.err) {
+				t.Errorf("%s, %s: error %v, want %q", from, tt.name, err, tt.err)
+			}
+		}
+	}
+	// Another file of the same image, and one of the same inode number in another.
+	var two [2]fs.FS
+	for i, at := range []int{0, 5000} {
+		d := make(dirty, 1<<20)
+		if err := Create(d, 1<<20, fstest.MapFS{"f": holed(16384, at), "g": holed(16384, 5000)}, sparse); err != nil {
+			t.Fatal(err)
+		}
+		v, err := Open(bytes.NewReader(d), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if two[i], err = v.Files(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, files := range []swapped{{two[0].(fs.ReadLinkFS), two[0], "g"}, {two[0].(fs.ReadLinkFS), two[1], "f"}} {
+		if err := Create(make(dirty, 1<<20), 1<<20, files, sparse); err == nil || !strings.Contains(err.Error(), "f: it has something where it had a hole") {
+			t.Errorf("%s in place of f: %v", files.path, err)
+		}
+	}
+	to := make5A(1 << 20)
+	if err := Create(to, 1<<20, liar{fstest.MapFS{"f": mapFile(10, 0)}, 9}, sparse); err == nil || !strings.Contains(err.Error(), "it has 9 bytes, not 10") || !bytes.Equal(to, make5A(1<<20)) {
+		t.Errorf("one shorter than it says: %v", err)
 	}
 }
 

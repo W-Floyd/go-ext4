@@ -46,7 +46,7 @@ err = ext4.Create(w, 2<<30, os.DirFS("root"), ext4.Options{
 - **The format** is ext4 with extents and metadata checksums. ext2 and ext3 are not made.
 - **The journal** is empty, and of the size `mke2fs` would give it unless `Options.Journal` says.
 - **Extended attributes**, and so ACLs, capabilities and SELinux labels, are those `Attributes` gives. A file's must fit its inode and one block.
-- **Holes** in files are written as zeros.
+- **Holes** are kept of another image's files, and with `Options.Sparse` are made of the blocks of other files that are only zeros.
 
 ### Copying an image
 
@@ -55,7 +55,7 @@ files, err := fs.Files() // an io/fs.FS
 err = ext4.Create(w, 4<<30, files, ext4.Options{UUID: uuid, Label: fs.Label()})
 ```
 
-Owners, devices, hard links and extended attributes are kept. `Attributes` may still change them, and wrapping `files` may leave some out. Not kept: times but that of modification, inode flags and numbers, and holes, so a copy with sparse files needs more room.
+Owners, devices, hard links, holes and extended attributes are kept. `Attributes` may still change them, and wrapping `files` may leave some out. Not kept: times other than that of modification, and inode flags and numbers.
 
 ## Notes
 
