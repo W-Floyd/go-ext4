@@ -13,8 +13,8 @@ import (
 	"testing"
 )
 
-// TestExternalCreate has Linux, in a container, check, read, write to, grow and add a journal to
-// filesystems made here.
+// TestExternalCreate has Linux, in a container, check, read, write to and grow filesystems made
+// here, and recover them from their journals.
 func TestExternalCreate(t *testing.T) {
 	if os.Getenv("EXT4_EXTERNAL") == "" {
 		t.Skip("EXT4_EXTERNAL is not set")
@@ -72,7 +72,7 @@ func TestExternalCreate(t *testing.T) {
 		case "1024", "large-1024":
 			o.BlockSize, o.Label = 1024, "of 1024"
 		case "2048":
-			o.BlockSize = 2048
+			o.BlockSize, o.Journal = 2048, NoJournal
 		case "zeroed":
 			o.Zeroed = true
 		}
@@ -105,46 +105,72 @@ func TestExternalCreate(t *testing.T) {
 	cmd.Stdin = strings.NewReader(`
 (apt-get update && apt-get install -y e2fsprogs) >/dev/null 2>&1
 export TZ=UTC
-mkdir /m
+mkdir /cut
+mount -t tmpfs -o size=3G tmpfs /cut # not on the disk of whoever runs this
 cd /d
 for v in *; do
+	(
+	m=/m-$v
+	mkdir $m
 	(
 	set -e
 	e2fsck -fn $v
 	if [ $v = vast ]; then
-		mount -t ext4 -o loop,ro $v /m
-		[ "$(stat -c %s /m/vast) $(tail -c 2 /m/vast | od -An -tx1)" = "3221225473  00 01" ]
+		mount -t ext4 -o loop,ro $v $m
+		[ "$(stat -c %s $m/vast) $(tail -c 2 $m/vast | od -An -tx1)" = "3221225473  00 01" ]
 		exit
 	fi
-	mount -t ext4 -o loop,ro $v /m
-	(cd /m; find . | while IFS= read -r p; do
+	mount -t ext4 -o loop,ro $v $m
+	(cd $m; find . | while IFS= read -r p; do
 		h=; if [ -L "$p" ]; then h=" $(readlink "$p")"; elif [ -f "$p" ]; then h=" $(sha256sum < "$p" | cut -d' ' -f1)"; fi
 		n=${p#./}
 		echo "$n|$(stat -c '%f %u:%g %h %t:%T %y' "$p" | sed 's/ +0000//')$h"
-	done) > /tmp/list
-	mv /tmp/list $v.list
-	umount /m
-	mount -t ext4 -o loop $v /m
-	mkdir "/m/made by Linux"
-	head -c 30000000 /dev/urandom > "/m/made by Linux/and filled"
-	for i in $(seq 2000); do : > "/m/dir/another $i"; done
-	rm /m/over /m/linked "/m/link of 60"
-	rm -r /m/deeper
-	umount /m
+	done) > /tmp/$v.list
+	mv /tmp/$v.list $v.list
+	umount $m
+	mount -t ext4 -o loop $v $m
+	mkdir "$m/made by Linux"
+	head -c 30000000 /dev/urandom > "$m/made by Linux/and filled"
+	for i in $(seq 2000); do : > "$m/dir/another $i"; done
+	rm $m/over $m/linked "$m/link of 60"
+	rm -r $m/deeper
+	umount $m
 	e2fsck -fn $v
-	tune2fs -j $v
+	[ $v != 2048 ] || tune2fs -j $v
 	truncate -s +200M $v
 	e2fsck -fp $v
 	resize2fs $v
 	e2fsck -fn $v
-	mount -t ext4 -o loop $v /m
-	cmp /m/large.bin /m/dir/linked
-	umount /m
+	mount -t ext4 -o loop $v $m
+	cmp $m/large.bin $m/dir/linked
+	if [ $v = huge ]; then # slow to copy
+		umount $m
+		exit
+	fi
+	# What is on the disk while it is in use is what a power cut would leave.
+	mkdir $m/lost-power
+	for i in $(seq 300); do echo $i > $m/lost-power/$i; done
+	sync -f $m
+	for i in $(seq 300); do echo more >> $m/lost-power/$i; mv $m/lost-power/$i $m/lost-power/new$i; done
+	sync $m/lost-power/new300
+	dd if=$v of=/cut/$v bs=64K conv=sparse status=none
+	umount $m
+	dumpe2fs -h /cut/$v 2>/dev/null | grep -q needs_recovery
+	dd if=/cut/$v of=/cut/$v-2 bs=64K conv=sparse status=none
+	mount -t ext4 -o loop /cut/$v $m
+	[ "$(cat $m/lost-power/new300 | tr '\n' ' ')" = "300 more " ]
+	umount $m
+	e2fsck -fn /cut/$v
+	e2fsck -fy /cut/$v-2 || [ $? = 1 ]
+	e2fsck -fn /cut/$v-2
+	rm /cut/$v /cut/$v-2
 	) > $v.log 2>&1
 	[ $? != 0 ] || echo ok > $v.ok
-	umount /m 2>/dev/null
+	umount $m 2>/dev/null
+	) &
 done
-dmesg | grep -i 'ext4.*error' | tail -5
+wait
+dmesg | grep -i 'ext4.*loop.*error' | tail -5
 `)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

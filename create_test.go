@@ -124,6 +124,8 @@ func TestCreate(t *testing.T) {
 		{"two groups", 200 << 20, sampleTree(), func(o *Options) {}, 51200},
 		{"a last group too small", 128<<20 + 64<<10, sampleTree(), func(o *Options) {}, 32768},
 		{"part of a block over", 64<<20 + 1000, sampleTree(), func(o *Options) {}, 16384},
+		{"no journal", 64 << 20, sampleTree(), func(o *Options) { o.Journal = NoJournal }, 16384},
+		{"a journal over groups", 64 << 20, sampleTree(), func(o *Options) { o.BlockSize = 1024; o.Journal = 20 << 20 }, 65536},
 		{"empty", 1 << 20, nil, func(o *Options) {}, 256},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -275,6 +277,11 @@ func TestCreateRefuses(t *testing.T) {
 		{"large blocks", 1 << 20, nil, Options{UUID: uuid, BlockSize: 8192}, "blocks of 8192"},
 		{"a long label", 1 << 20, nil, Options{UUID: uuid, Label: "seventeen of them"}, "longer than a label"},
 		{"inodes less than none", 1 << 20, nil, Options{UUID: uuid, Inodes: -1}, "-1 inodes"},
+		{"a journal too small", 64 << 20, nil, Options{UUID: uuid, Journal: 1023 << 12}, "a journal of 4190208 bytes"},
+		{"a journal too large", 1 << 40, nil, Options{UUID: uuid, Journal: 10240001 << 12}, "a journal of"},
+		{"part of a block of journal", 64 << 20, nil, Options{UUID: uuid, Journal: 4<<20 + 1}, "a journal of 4194305 bytes"},
+		{"a journal less than none", 64 << 20, nil, Options{UUID: uuid, Journal: -2}, "a journal of -2 bytes"},
+		{"no room for a journal", 2 << 20, nil, Options{UUID: uuid, Journal: 4 << 20}, "the files do not fit: the journal needs 1024 blocks"},
 		{"a name too long", 1 << 20, fstest.MapFS{strings.Repeat("é", 128): mapFile(0, 0)}, plain, "too long"},
 		{"a symlink to nothing", 1 << 20, fstest.MapFS{"f": {Mode: fs.ModeSymlink}}, plain, "a path of 0 bytes"},
 		{"a symlink too long", 1 << 20, fstest.MapFS{"f": {Mode: fs.ModeSymlink, Data: make([]byte, 4096)}}, plain, "a path of 4096 bytes"},
@@ -480,5 +487,64 @@ func TestFree(t *testing.T) {
 	sb, desc := d[1024:], d[4096:]
 	if le.Uint32(sb[0x0C:]) != 243 || le.Uint16(desc[0x0C:]) != 243 || le.Uint32(sb[0x10:]) != 53 || le.Uint16(desc[0x0E:]) != 53 || le.Uint16(desc[0x10:]) != 2 {
 		t.Errorf("superblock %x, descriptor %x", sb[:0x14], desc[:0x20])
+	}
+}
+
+// TestJournal is of where the journal is, and that nothing is left in it for Linux to take for a
+// transaction.
+func TestJournal(t *testing.T) {
+	for _, tt := range []struct {
+		size, journal, blocks int64
+		zeroed                bool
+	}{
+		{2047 << 12, 0, 0, false},
+		{2048 << 12, 0, 1024, false},
+		{32767 << 12, 0, 1024, false},
+		{32768 << 12, 0, 4096, false},
+		{64 << 20, NoJournal, 0, false},
+		{64 << 20, 1024 << 12, 1024, false},
+		{64 << 20, 5000 << 12, 5000, true},
+	} {
+		d := make5A(tt.size)
+		if tt.zeroed {
+			clear(d)
+		}
+		if err := Create(d, tt.size, nil, Options{UUID: uuid, Time: when, Journal: tt.journal, Zeroed: tt.zeroed}); err != nil {
+			t.Fatal(err)
+		}
+		v, err := Open(bytes.NewReader(d), tt.size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb := d[1024:2048]
+		if has := v.Features().Compat&4 != 0; has != (tt.blocks > 0) || le.Uint32(sb[0xE0:]) != map[bool]uint32{true: 8}[has] {
+			t.Errorf("of %d: features %x, inode %d", tt.size, v.Features(), le.Uint32(sb[0xE0:]))
+		}
+		if tt.blocks == 0 {
+			continue
+		}
+		f, err := (&inodeReader{fs: v}).read(8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Size != tt.blocks<<12 || f.Mode != 0o100600 || sb[0xFD] != 1 || !f.Modified.Equal(when) || !bytes.Equal(sb[0x10C:0x148], f.iblock[:]) || int64(le.Uint32(sb[0x14C:])) != f.Size {
+			t.Errorf("of %d: the journal is %+v", tt.size, f)
+		}
+		r, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := make([]byte, f.Size)
+		copy(want, "\xC0\x3B\x39\x98\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x10\x00")
+		want[0x12], want[0x13] = byte(tt.blocks>>8), byte(tt.blocks)
+		want[0x17], want[0x1B], want[0x43] = 1, 1, 1
+		copy(want[0x30:], uuid[:])
+		if !bytes.Equal(got, want) {
+			t.Errorf("of %d: the journal holds something else: %x", tt.size, got[:0x50])
+		}
 	}
 }

@@ -43,7 +43,8 @@ err = ext4.Create(w, 2<<30, os.DirFS("root"), ext4.Options{
 - **The files** are any `fs.FS`. Modes, symlinks and times are kept. All are root's, and hard links and device numbers are not known, unless `Attributes` says.
 - **The same arguments make the same bytes.** Files are in the order of their names.
 - **The format** is ext4 with extents and metadata checksums. ext2 and ext3 are not made.
-- **Not written:** a journal, which `tune2fs -j` adds, and extended attributes, so no ACLs, capabilities or SELinux labels.
+- **The journal** is empty, and of the size `mke2fs` would give it unless `Options.Journal` says.
+- **Not written:** extended attributes, so no ACLs, capabilities or SELinux labels.
 - **Holes** in files are written as zeros.
 
 ## Notes

@@ -27,15 +27,22 @@ type Options struct {
 	// Inodes is the least number of them, and so of files there can come to be: if 0, one for
 	// each 16 KiB, and never fewer than are used.
 	Inodes int64
+	// Journal is its size in bytes, of 1024 blocks or more. If 0 it is as mke2fs has it, by the
+	// filesystem's size: none below 2048 blocks. If NoJournal there is none.
+	Journal int64
 	// Time is when the filesystem was made, and that of files that have none.
 	Time time.Time
-	// Zeroed says that w holds only zeros, as a new file does. Linux otherwise writes them to
-	// what is unused of the inode tables, in the background, once it is mounted.
+	// Zeroed says that w holds only zeros, as a new file does. The journal is then not written
+	// but for its start, and nor, once it is mounted, does Linux clear in the background what is
+	// unused of the inode tables.
 	Zeroed bool
 	// Attributes, if set, may change what is kept of the file or directory at path, "." for the
 	// root.
 	Attributes func(path string, a *Attributes) error
 }
+
+// NoJournal is for Options.Journal.
+const NoJournal = -1
 
 // Attributes are what an inode holds of a file besides its contents.
 type Attributes struct {
@@ -54,7 +61,10 @@ type Attributes struct {
 const (
 	newInodeSize   = 256
 	bytesPerInode  = 16384
+	journalInode   = 8
 	firstInode     = 11
+	leastJournal   = 1024 // blocks
+	mostJournal    = 10240000
 	lostFoundName  = "lost+found"
 	lostFoundSize  = 16384
 	maxLinks       = 65000
@@ -67,8 +77,9 @@ const (
 	rootExtents    = 4
 	maxFileSectors = math.MaxUint32
 
-	compatExtAttr  = 0x8
-	compatDirIndex = 0x20
+	compatHasJournal = 0x4
+	compatExtAttr    = 0x8
+	compatDirIndex   = 0x20
 
 	roCompatLargeFile    = 0x2
 	roCompatDirNlink     = 0x20
@@ -88,8 +99,7 @@ var le = binary.LittleEndian
 //
 // Modes, symbolic links and times are kept, a file having the same for all its times. Owners are
 // not, and nor are extended attributes, devices' numbers and that files are linked: see
-// [Options.Attributes]. There is no journal, which tune2fs -j can add, and "lost+found" is made if
-// files has none. That all fits is checked before w is written to; an error after that leaves it
+// [Options.Attributes]. "lost+found" is made if files has none. That all fits is checked before w is written to; an error after that leaves it
 // unusable.
 func Create(w io.WriterAt, size int64, files iofs.FS, o Options) error {
 	b := &builder{w: w, files: files, o: o, bs: o.BlockSize}
@@ -113,6 +123,9 @@ func Create(w io.WriterAt, size int64, files iofs.FS, o Options) error {
 		return fmt.Errorf("ext4: %w", err)
 	}
 	if err := b.plan(size / b.bs); err != nil {
+		return err
+	}
+	if err := b.addJournal(); err != nil {
 		return err
 	}
 	for _, n := range b.inodes {
@@ -146,6 +159,7 @@ type inode struct {
 	data   []byte // of a directory or long symlink
 	parent *inode
 	names  []name
+	sparse bool // data is followed by what is zeros already
 
 	iblock [iblockSize]byte
 	flags  uint32
@@ -180,6 +194,7 @@ type builder struct {
 	groups                   []group
 	current                  int // the group next to have a block used
 	inodes                   []*inode
+	journal                  *inode
 }
 
 type group struct {
@@ -468,6 +483,44 @@ func (b *builder) plan(blocks int64) error {
 	return nil
 }
 
+// addJournal makes an empty one, first of what has blocks. Linux adds checksums to it once it is
+// used.
+func (b *builder) addJournal() error {
+	size := b.o.Journal / b.bs
+	switch {
+	case b.o.Journal == NoJournal:
+		return nil
+	case b.o.Journal == 0:
+		for _, d := range []struct{ blocks, size int64 }{
+			{2048, 1024}, {32 << 10, 4 << 10}, {256 << 10, 8 << 10}, {512 << 10, 16 << 10},
+			{4 << 20, 32 << 10}, {8 << 20, 64 << 10}, {16 << 20, 128 << 10}, {32 << 20, 256 << 10},
+		} {
+			if b.blocks >= d.blocks {
+				size = d.size
+			}
+		}
+		if size == 0 {
+			return nil
+		}
+	case b.o.Journal%b.bs != 0 || size < leastJournal || size > mostJournal:
+		return fmt.Errorf("ext4: a journal of %d bytes, in blocks of %d", b.o.Journal, b.bs)
+	}
+	j := make([]byte, b.bs)
+	be := binary.BigEndian
+	be.PutUint32(j, 0xC03B3998)
+	be.PutUint32(j[0x04:], 4) // a superblock, version 2
+	be.PutUint32(j[0x0C:], uint32(b.bs))
+	be.PutUint32(j[0x10:], uint32(size))
+	be.PutUint32(j[0x14:], 1) // the first block of the log, and of the transactions
+	be.PutUint32(j[0x18:], 1)
+	copy(j[0x30:], b.o.UUID[:])
+	be.PutUint32(j[0x40:], 1) // the filesystems that use it
+	b.journal = &inode{path: "the journal", number: journalInode, mode: modeRegular | 0o600, links: 1,
+		a: Attributes{Modified: b.o.Time}, size: size * b.bs, data: j, sparse: b.o.Zeroed}
+	b.inodes = slices.Insert(b.inodes, 0, b.journal)
+	return nil
+}
+
 // take uses the next n blocks.
 func (b *builder) take(n int64) ([]run, error) {
 	var out []run
@@ -634,6 +687,14 @@ func (b *builder) groupTables() error {
 	copy(sb[0x78:], b.o.Label)
 	copy(sb[0xEC:], b.o.UUID[:]) // the seed of names' hashes
 	sb[0xFC] = 1                 // half MD4
+	if j := b.journal; j != nil {
+		le.PutUint32(sb[0x5C:], compatHasJournal|compatExtAttr|compatDirIndex)
+		le.PutUint32(sb[0xE0:], journalInode)
+		sb[0xFD] = 1 // what follows is a copy of where it is, should its inode be lost
+		copy(sb[0x10C:], j.iblock[:])
+		le.PutUint32(sb[0x148:], uint32(j.size>>32))
+		le.PutUint32(sb[0x14C:], uint32(j.size))
+	}
 	le.PutUint16(sb[0x15C:], 32)
 	le.PutUint16(sb[0x15E:], 32)
 	le.PutUint32(sb[0x160:], 1) // the hash takes characters as signed
@@ -735,6 +796,9 @@ func (b *builder) contents(n *inode) error {
 		rest := n.data
 		for _, r := range n.runs {
 			k := min(int64(len(rest)), r.count*b.bs)
+			if n.sparse {
+				return b.put(rest, r.first*b.bs)
+			}
 			if err := b.padded(rest[:k], r.first*b.bs, r.count*b.bs); err != nil {
 				return err
 			}
