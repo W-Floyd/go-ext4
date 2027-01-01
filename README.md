@@ -58,8 +58,6 @@ err = ext4.Create(w, 2<<30, os.DirFS("root"), ext4.Options{
 - **The journal is not replayed.** `FS.NeedsRecovery` says whether it might hold newer metadata.
 - **Checksums are not verified** when reading.
 
-The `jbd2` package parses a journal from an `io.Reader` over its bytes. Nothing in `ext4` uses it.
-
 ## Development
 
 `scripts/` regenerates the images in `assets/` that are not original; it needs e2fsprogs.
