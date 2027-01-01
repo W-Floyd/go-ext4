@@ -66,7 +66,7 @@ func TestExternalCreate(t *testing.T) {
 	want = append(want, "lost+found|41c0 0:0 2 0:0 "+when.Format("2006-01-02 15:04:05.000000000"))
 
 	dir := t.TempDir()
-	sizes := map[string]int64{"1024": 300 << 20, "2048": 300 << 20, "4096": 64 << 20, "zeroed": 1 << 30, "huge": 200 << 30, "large-1024": 20 << 30}
+	sizes := map[string]int64{"1024": 300 << 20, "2048": 300 << 20, "4096": 64 << 20, "zeroed": 1 << 30, "huge": 200 << 30, "large-1024": 20 << 30, "copied": 128 << 20}
 	for name, size := range sizes {
 		o := sampleOptions()
 		switch name {
@@ -81,7 +81,22 @@ func TestExternalCreate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := Create(f, size, tree, o); err != nil {
+		files := fs.FS(tree)
+		if name == "copied" {
+			from := make(dirty, 64<<20)
+			if err := Create(from, 64<<20, tree, o); err != nil {
+				t.Fatal(err)
+			}
+			v, err := Open(bytes.NewReader(from), 64<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if files, err = v.Files(); err != nil {
+				t.Fatal(err)
+			}
+			o.Attributes = nil
+		}
+		if err := Create(f, size, files, o); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if st, err := f.Stat(); err != nil || st.Size() != size {

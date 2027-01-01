@@ -1260,6 +1260,9 @@ func FuzzImage(f *testing.F) {
 			seen[e.Path] = e.Inode
 			return nil
 		})
+		if files, err := fs.Files(); err == nil {
+			Create(make(dirty, 1<<20), 1<<20, files, Options{UUID: uuid})
+		}
 		looked := 0
 		for p, inode := range seen {
 			if twice[p] {

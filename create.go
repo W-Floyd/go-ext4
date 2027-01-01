@@ -48,7 +48,7 @@ const NoJournal = -1
 type Attributes struct {
 	// Mode is as files has it. Its type cannot be changed.
 	Mode iofs.FileMode
-	// UID and GID are 0 unless set.
+	// UID and GID, like all below, are empty unless files is of [FS.Files].
 	UID, GID uint32
 	Modified time.Time
 	// Major and Minor are of a device.
@@ -102,9 +102,9 @@ var le = binary.LittleEndian
 // its own tables. What w held before is not read, and may be left where nothing is. The same
 // arguments make the same bytes.
 //
-// Modes, symbolic links and times are kept, a file having the same for all its times. Owners are
-// not, and nor are extended attributes, devices' numbers and that files are linked: see
-// [Options.Attributes]. "lost+found" is made if files has none, and Attributes is not asked about
+// Modes, symbolic links and times are kept, a file having the same for all its times. Owners,
+// extended attributes, devices' numbers and that files are linked are kept of what [FS.Files] gives,
+// and are otherwise for [Options.Attributes] to say. Holes are written as zeros. "lost+found" is made if files has none, and Attributes is not asked about
 // it. That all fits is checked before w is written to; an error after that leaves it unusable.
 func Create(w io.WriterAt, size int64, files iofs.FS, o Options) error {
 	b := &builder{w: w, files: files, o: o, bs: o.BlockSize}
@@ -224,6 +224,11 @@ func (b *builder) read() error {
 		to         string
 	}
 	var links []link
+	type origin struct {
+		fs    *FS
+		inode uint32
+	}
+	first := map[origin]string{} // of the hard links to it, the path
 	visit := func(p string, d iofs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -239,6 +244,20 @@ func (b *builder) read() error {
 		}
 		if n.a.Modified.IsZero() {
 			n.a.Modified = b.o.Time
+		}
+		// Set if it is a hard link, or the first of some.
+		var linked *File
+		if f, ok := info.Sys().(*File); ok {
+			n.a.UID, n.a.GID, n.a.Major, n.a.Minor = f.UID, f.GID, f.Major, f.Minor
+			if !f.IsDir && f.Links > 1 {
+				linked = f
+				n.a.HardLink = first[origin{f.fs, f.Inode}]
+			}
+			if n.a.HardLink == "" {
+				if n.a.Xattrs, err = f.Xattrs(); err != nil {
+					return fmt.Errorf("%s: %w", p, err)
+				}
+			}
 		}
 		if b.o.Attributes != nil {
 			if err := b.o.Attributes(p, &n.a); err != nil {
@@ -272,6 +291,11 @@ func (b *builder) read() error {
 			}
 			links = append(links, link{in, d.Name(), p, n.a.HardLink})
 			return nil
+		}
+		if linked != nil {
+			if of := (origin{linked.fs, linked.Inode}); first[of] == "" {
+				first[of] = p
+			}
 		}
 		in.names = append(in.names, name{d.Name(), n})
 		n.parent = in
