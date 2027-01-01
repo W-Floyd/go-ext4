@@ -43,6 +43,12 @@ type File struct {
 	Size  int64
 	IsDir bool
 
+	UID, GID uint32
+	// Links is 1 for a directory with more than are counted.
+	Links uint16
+	// Major and Minor are 0 but for a device.
+	Major, Minor uint32
+
 	// Inline is whether the content is in the inode itself, by the inline_data
 	// feature or as a short symlink's target, and so in no block of its own.
 	// Extents then points into the inode table.
@@ -61,6 +67,8 @@ type File struct {
 	off    int64 // of the inode in the image
 	flags  uint32
 	iblock [iblockSize]byte
+
+	xattrBlock uint64 // or 0
 }
 
 // FileMode is Mode as the standard library has it. An unknown type is
@@ -202,6 +210,22 @@ func (fs *FS) parseInode(b []byte) (File, error) {
 	le := binary.LittleEndian
 	f := File{fs: fs, Mode: le.Uint16(b), flags: le.Uint32(b[0x20:]), iblock: [iblockSize]byte(b[iblockOffset:])}
 	f.IsDir = f.Mode&modeFormat == modeDir
+	f.UID = uint32(le.Uint16(b[0x02:])) | uint32(le.Uint16(b[0x78:]))<<16
+	f.GID = uint32(le.Uint16(b[0x18:])) | uint32(le.Uint16(b[0x7A:]))<<16
+	f.Links = le.Uint16(b[0x1A:])
+	f.xattrBlock = uint64(le.Uint32(b[0x68:]))
+	if fs.incompat(incompat64bit) {
+		f.xattrBlock |= uint64(le.Uint16(b[0x76:])) << 32
+	}
+	if format := f.Mode & modeFormat; format == modeCharDev || format == modeBlockDev {
+		// The second form is for what does not fit the first.
+		if d := le.Uint32(f.iblock[:]); d != 0 {
+			f.Major, f.Minor = d>>8&0xFF, d&0xFF
+		} else {
+			d = le.Uint32(f.iblock[4:])
+			f.Major, f.Minor = d>>8&0xFFF, d&0xFF|d>>12&0xFFF00
+		}
+	}
 
 	size := uint64(le.Uint32(b[0x04:]))
 	// The high half means something else in the others, unless large_dir says not.

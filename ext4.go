@@ -59,7 +59,7 @@ const (
 	incompatCasefold   = 0x20000
 
 	// Of these, ea_inode matters only to xattrs, and casefold only to how a name
-	// is compared.
+	// casefold matters only to how a name is compared.
 	incompatSupported = incompatFiletype | incompatRecover | incompatMetaBG | incompatExtents |
 		incompat64bit | incompatMMP | incompatFlexBG | incompatEAInode | incompatCsumSeed |
 		incompatLargeDir | incompatInlineData | incompatCasefold

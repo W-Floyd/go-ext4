@@ -35,16 +35,17 @@ err = ext4.Create(w, 2<<30, os.DirFS("root"), ext4.Options{
 		if strings.HasPrefix(path, "home/user") {
 			a.UID, a.GID = 1000, 1000
 		}
+		a.Xattrs = map[string][]byte{"security.selinux": label(path)}
 		return nil
 	},
 })
 ```
 
-- **The files** are any `fs.FS`. Modes, symlinks and times are kept. All are root's, and hard links and device numbers are not known, unless `Attributes` says.
+- **The files** are any `fs.FS`. Modes, symlinks and times are kept. All are root's, and hard links, device numbers and extended attributes are not known, unless `Attributes` says.
 - **The same arguments make the same bytes.** Files are in the order of their names.
 - **The format** is ext4 with extents and metadata checksums. ext2 and ext3 are not made.
 - **The journal** is empty, and of the size `mke2fs` would give it unless `Options.Journal` says.
-- **Not written:** extended attributes, so no ACLs, capabilities or SELinux labels.
+- **Extended attributes**, and so ACLs, capabilities and SELinux labels, are those `Attributes` gives. A file's must fit its inode and one block.
 - **Holes** in files are written as zeros.
 
 ## Notes
@@ -53,6 +54,7 @@ err = ext4.Create(w, 2<<30, os.DirFS("root"), ext4.Options{
 - **Files may share blocks** (deduplicated images do), and this is not reported.
 - **Images are untrusted.** Whatever is inconsistent is an error wrapping `ErrCorrupt`; what lies past the end of a truncated image is `ErrTruncated` once it is needed. `ReadDir` still lists an entry whose inode is either, with its `Err` set; `Walk` and `Lookup` fail. A small image can still declare a sparse file of terabytes.
 - **Supported:** extents and block maps, 1 KiB to 64 KiB blocks, `64bit`, `flex_bg`, `meta_bg`, `bigalloc`, `inline_data`, `large_dir`, `casefold`, hash-tree directories, and filesystems without `filetype`. A filesystem with an incompatible feature that is not supported (such as `encrypt` or `compression`) is refused with `ErrUnsupported`, naming the feature.
+- **Extended attributes** (`File.Xattrs`) are as Linux's `getxattr` has them, wherever they are stored: in the inode, a block, or inodes of their own (`ea_inode`).
 - **The journal is not replayed.** `FS.NeedsRecovery` says whether it might hold newer metadata.
 - **Checksums are not verified** when reading.
 

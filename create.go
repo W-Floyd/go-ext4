@@ -53,6 +53,10 @@ type Attributes struct {
 	Modified time.Time
 	// Major and Minor are of a device.
 	Major, Minor uint32
+	// Xattrs are extended attributes, as [File.Xattrs] has them: of user, trusted and security, and
+	// ACLs. Those of a file must fit a block, less what fits its inode. Mode is not changed to agree
+	// with an ACL.
+	Xattrs map[string][]byte
 	// HardLink is the path of another file, not a directory, that this is to be the same as. The
 	// rest is then ignored, and so are this one's contents.
 	HardLink string
@@ -60,6 +64,7 @@ type Attributes struct {
 
 const (
 	newInodeSize   = 256
+	newExtraSize   = 32 // of it, past the first 128
 	bytesPerInode  = 16384
 	journalInode   = 8
 	firstInode     = 11
@@ -94,13 +99,13 @@ var le = binary.LittleEndian
 
 // Create makes w, from its start, an ext4 filesystem that holds what files does; nil is an empty
 // one. It is of size bytes, or a little less if a last block group would have room for no more than
-// its own tables. What w held before is not
-// read, and may be left where nothing is. The same arguments make the same bytes.
+// its own tables. What w held before is not read, and may be left where nothing is. The same
+// arguments make the same bytes.
 //
 // Modes, symbolic links and times are kept, a file having the same for all its times. Owners are
 // not, and nor are extended attributes, devices' numbers and that files are linked: see
-// [Options.Attributes]. "lost+found" is made if files has none. That all fits is checked before w is written to; an error after that leaves it
-// unusable.
+// [Options.Attributes]. "lost+found" is made if files has none, and Attributes is not asked about
+// it. That all fits is checked before w is written to; an error after that leaves it unusable.
 func Create(w io.WriterAt, size int64, files iofs.FS, o Options) error {
 	b := &builder{w: w, files: files, o: o, bs: o.BlockSize}
 	if b.bs == 0 {
@@ -166,6 +171,9 @@ type inode struct {
 	runs   []run
 	tree   []node
 	blocks int64 // all it has
+
+	inXattrs, outXattrs []byte // in the inode, and in a block
+	xattrBlock          int64
 }
 
 type name struct {
@@ -242,6 +250,11 @@ func (b *builder) read() error {
 		}
 		if n.mode, err = rawMode(n.a.Mode); err != nil {
 			return fmt.Errorf("%s: %w", p, err)
+		}
+		if p == "." || n.a.HardLink == "" {
+			if err := b.setXattrs(n); err != nil {
+				return fmt.Errorf("%s: %w", p, err)
+			}
 		}
 		if p == "." {
 			if !d.IsDir() {
@@ -543,15 +556,25 @@ func (b *builder) take(n int64) ([]run, error) {
 
 // place gives n its blocks, and the extents that say where they are.
 func (b *builder) place(n *inode) error {
+	if n.outXattrs != nil {
+		at, err := b.take(1)
+		if err != nil {
+			return fmt.Errorf("%w: %s needs a block more than there are", err, n.path)
+		}
+		n.xattrBlock = at[0].first
+		n.blocks++
+		le.PutUint32(n.outXattrs[0x10:], crc(crc(b.seed, le.AppendUint64(nil, uint64(n.xattrBlock))), n.outXattrs))
+	}
 	format := n.mode & modeFormat
 	if format != modeRegular && n.data == nil {
 		return nil
 	}
 	n.flags = flagExtents
 	var err error
-	n.blocks = (n.size + b.bs - 1) / b.bs
-	if n.runs, err = b.take(n.blocks); err != nil {
-		return fmt.Errorf("%w: %s needs %d blocks more than there are", err, n.path, n.blocks)
+	blocks := (n.size + b.bs - 1) / b.bs
+	n.blocks += blocks
+	if n.runs, err = b.take(blocks); err != nil {
+		return fmt.Errorf("%w: %s needs %d blocks more than there are", err, n.path, blocks)
 	}
 	// No run is as long as an extent can be: a group has no more blocks, and its own tables.
 	entries := make([]byte, 0, len(n.runs)*extentSize)
@@ -695,8 +718,8 @@ func (b *builder) groupTables() error {
 		le.PutUint32(sb[0x148:], uint32(j.size>>32))
 		le.PutUint32(sb[0x14C:], uint32(j.size))
 	}
-	le.PutUint16(sb[0x15C:], 32)
-	le.PutUint16(sb[0x15E:], 32)
+	le.PutUint16(sb[0x15C:], newExtraSize)
+	le.PutUint16(sb[0x15E:], newExtraSize)
 	le.PutUint32(sb[0x160:], 1) // the hash takes characters as signed
 	sb[0x175] = 1               // CRC-32C
 	for _, t := range []struct{ low, high int }{{0x30, 0x274}, {0x40, 0x277}, {0x108, 0x276}} {
@@ -755,10 +778,12 @@ func (b *builder) inode(to []byte, n *inode) {
 	le.PutUint32(to[0x1C:], uint32(n.blocks*(b.bs/512)))
 	le.PutUint32(to[0x20:], n.flags)
 	copy(to[iblockOffset:], n.iblock[:])
+	le.PutUint32(to[0x68:], uint32(n.xattrBlock))
 	le.PutUint32(to[0x6C:], uint32(n.size>>32))
 	le.PutUint16(to[0x78:], uint16(n.a.UID>>16))
 	le.PutUint16(to[0x7A:], uint16(n.a.GID>>16))
-	le.PutUint16(to[0x80:], 32)
+	le.PutUint16(to[0x80:], newExtraSize)
+	copy(to[oldInodeSize+newExtraSize:], n.inXattrs)
 	t := time.Unix(0, 0)
 	if !n.a.Modified.IsZero() {
 		t = clampTime(n.a.Modified)
@@ -785,8 +810,13 @@ func clampTime(t time.Time) time.Time {
 	return t
 }
 
-// contents writes what n's blocks hold, and its extent tree's.
+// contents writes what n's blocks hold, its extent tree's and its xattrs'.
 func (b *builder) contents(n *inode) error {
+	if n.outXattrs != nil {
+		if err := b.put(n.outXattrs, n.xattrBlock*b.bs); err != nil {
+			return err
+		}
+	}
 	for _, t := range n.tree {
 		if err := b.put(t.b, t.at*b.bs); err != nil {
 			return err

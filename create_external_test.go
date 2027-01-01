@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,7 +104,7 @@ func TestExternalCreate(t *testing.T) {
 	f.Close()
 	cmd := exec.Command("docker", "run", "--rm", "-i", "--privileged", "-v", dir+":/d", "debian:stable-slim", "sh", "-s")
 	cmd.Stdin = strings.NewReader(`
-(apt-get update && apt-get install -y e2fsprogs) >/dev/null 2>&1
+(apt-get update && apt-get install -y e2fsprogs attr acl) >/dev/null 2>&1
 export TZ=UTC
 mkdir /cut
 mount -t tmpfs -o size=3G tmpfs /cut # not on the disk of whoever runs this
@@ -127,11 +128,17 @@ for v in *; do
 		echo "$n|$(stat -c '%f %u:%g %h %t:%T %y' "$p" | sed 's/ +0000//')$h"
 	done) > /tmp/$v.list
 	mv /tmp/$v.list $v.list
+	(cd $m; getfattr -h -d -m - -e hex . exact empty large.bin linked secret dir link "link of 60" pipe; getfacl -cn secret) > /tmp/$v.xattrs
+	mv /tmp/$v.xattrs $v.xattrs
 	umount $m
 	mount -t ext4 -o loop $v $m
 	mkdir "$m/made by Linux"
 	head -c 30000000 /dev/urandom > "$m/made by Linux/and filled"
 	for i in $(seq 2000); do : > "$m/dir/another $i"; done
+	setfattr -n user.long -v shorter $m/empty
+	setfattr -x user.zz $m/empty
+	setfattr -n user.new -v "$(head -c 500 /dev/zero | tr '\0' n)" $m/exact
+	setfacl -m u:5:r $m/secret
 	rm $m/over $m/linked "$m/link of 60"
 	rm -r $m/deeper
 	umount $m
@@ -143,6 +150,9 @@ for v in *; do
 	e2fsck -fn $v
 	mount -t ext4 -o loop $v $m
 	cmp $m/large.bin $m/dir/linked
+	[ "$(getfattr --only-values -n user.long $m/empty)" = shorter ]
+	getfacl -cn $m/secret | grep -q '^user:5:r--$'
+	getfacl -cn "$m/dir/another 1" | grep -q '^user:1000:rwx'
 	if [ $v = huge ]; then # slow to copy
 		umount $m
 		exit
@@ -192,6 +202,9 @@ dmesg | grep -i 'ext4.*loop.*error' | tail -5
 		if err != nil {
 			t.Fatal(err)
 		}
+		if x, err := os.ReadFile(filepath.Join(dir, name+".xattrs")); err != nil || sortedXattrs(string(x)) != sortedXattrs(wantXattrs) {
+			t.Errorf("%s: xattrs %s, %v", name, x, err)
+		}
 		got := strings.Split(string(bytes.TrimSpace(b)), "\n")
 		for _, l := range got {
 			if !slices.Contains(want, l) {
@@ -202,6 +215,155 @@ dmesg | grep -i 'ext4.*loop.*error' | tail -5
 			if !slices.Contains(got, l) {
 				t.Errorf("%s: has no %s", name, l)
 			}
+		}
+	}
+}
+
+// sortedXattrs are each file's in the order of their names, which getfattr does not have them in.
+func sortedXattrs(s string) string {
+	files := strings.Split(strings.TrimSpace(s), "\n\n")
+	for i, f := range files {
+		l := strings.Split(f, "\n")
+		slices.Sort(l[1:])
+		files[i] = strings.Join(l, "\n")
+	}
+	return strings.Join(files, "\n\n")
+}
+
+const hexACL = "0x0200000001000600ffffffff02000700e8030000020004007011010004000400ffffffff080000000500000010000700ffffffff20000000ffffffff"
+
+var wantXattrs = `# file: .
+security.selinux=0x753a6f626a6563745f723a726f6f743a733000
+
+# file: exact
+security.capability=0x0100000200200000000000000000000000000000
+user.a=0x
+user.b=0x
+
+# file: empty
+security.selinux=0x753a6f626a6563745f723a656d7074793a733000
+trusted.t=0x` + strings.Repeat("74", 103) + `
+user.long=0x` + strings.Repeat("6c", 101) + `
+user.yy=0x` + strings.Repeat("79", 91) + `
+user.zz=0x` + strings.Repeat("7a", 90) + `
+user.é=0x` + strings.Repeat("65", 102) + `
+
+# file: large.bin
+user.most=0x` + strings.Repeat("6d", 960) + `
+
+# file: linked
+user.most=0x` + strings.Repeat("6d", 960) + `
+
+# file: secret
+system.posix_acl_access=` + hexACL + `
+
+# file: dir
+system.posix_acl_access=` + hexACL + `
+system.posix_acl_default=` + hexACL + `
+
+# file: link
+security.selinux=0x` + strings.Repeat("73", 200) + `
+
+# file: link of 60
+security.selinux=0x` + strings.Repeat("73", 200) + `
+
+# file: pipe
+security.selinux=0x` + strings.Repeat("73", 200) + `
+
+user::rw-
+user:1000:rwx
+user:70000:r--
+group::r--
+group:5:---
+mask::rwx
+other::---
+`
+
+// TestExternalAttributes reads what Linux set.
+func TestExternalAttributes(t *testing.T) {
+	if os.Getenv("EXT4_EXTERNAL") == "" {
+		t.Skip("EXT4_EXTERNAL is not set")
+	}
+	dir := t.TempDir()
+	cmd := exec.Command("docker", "run", "--rm", "-i", "--privileged", "-v", dir+":/d", "debian:stable-slim", "sh", "-s")
+	cmd.Stdin = strings.NewReader(`
+(apt-get update && apt-get install -y e2fsprogs attr acl) >/dev/null 2>&1
+set -e
+mkdir /cut /m
+mount -t tmpfs -o size=1G tmpfs /cut
+truncate -s 64M /cut/disk
+mke2fs -q -t ext4 -O ea_inode,64bit /cut/disk
+mount -o loop /cut/disk /m
+cd /m
+echo x > f
+chown 70000:4294967294 f
+ln f g
+setfattr -n user.none f
+setfattr -n user.small -v small f
+setfattr -n user.medium -v "$(head -c 1000 /dev/zero | tr '\0' m)" f
+setfattr -n user.large -v "$(head -c 30000 /dev/zero | tr '\0' l)" f
+setfattr -n trusted.t -v t f
+setfattr -n security.selinux -v label f
+setfacl -m u:1000:rwx,g:5:- f
+mkdir d
+setfacl -d -m u:1000:rwx d
+mknod -m 600 old c 1 3
+mknod -m 600 new b 259 70000
+mknod -m 600 none c 0 0
+cd /
+umount /m
+e2fsck -fn /cut/disk
+cp /cut/disk /d/disk
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "disk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := Open(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		owner = "\x01\x00\x06\x00\xFF\xFF\xFF\xFF"
+		named = "\x02\x00\x07\x00\xE8\x03\x00\x00"
+		group = "\x04\x00\x04\x00\xFF\xFF\xFF\xFF"
+		five  = "\x08\x00\x00\x00\x05\x00\x00\x00"
+		mask  = "\x10\x00\x07\x00\xFF\xFF\xFF\xFF"
+		other = "\x20\x00\x04\x00\xFF\xFF\xFF\xFF"
+	)
+	f := map[string][]byte{
+		"user.none": {}, "user.small": []byte("small"), "trusted.t": []byte("t"), "security.selinux": []byte("label"),
+		"user.medium":             bytes.Repeat([]byte("m"), 1000),
+		"user.large":              bytes.Repeat([]byte("l"), 30000),
+		"system.posix_acl_access": []byte("\x02\x00\x00\x00" + owner + named + group + five + mask + other),
+	}
+	for _, tt := range []struct {
+		path                   string
+		uid, gid, major, minor uint32
+		links                  uint16
+		xattrs                 map[string][]byte
+	}{
+		{"f", 70000, 4294967294, 0, 0, 2, f},
+		{"g", 70000, 4294967294, 0, 0, 2, f},
+		{"d", 0, 0, 0, 0, 2, map[string][]byte{"system.posix_acl_default": []byte("\x02\x00\x00\x00" +
+			"\x01\x00\x07\x00\xFF\xFF\xFF\xFF" + named + "\x04\x00\x05\x00\xFF\xFF\xFF\xFF" + mask + "\x20\x00\x05\x00\xFF\xFF\xFF\xFF")}},
+		{"old", 0, 0, 1, 3, 1, nil},
+		{"new", 0, 0, 259, 70000, 1, nil},
+		{"none", 0, 0, 0, 0, 1, nil},
+	} {
+		e, err := v.Lookup(tt.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x, err := e.Xattrs()
+		if err != nil || !maps.EqualFunc(x, tt.xattrs, bytes.Equal) {
+			t.Errorf("%s has xattrs %.300q, %v", tt.path, x, err)
+		}
+		if e.UID != tt.uid || e.GID != tt.gid || e.Major != tt.major || e.Minor != tt.minor || e.Links != tt.links {
+			t.Errorf("%s is %+v", tt.path, e)
 		}
 	}
 }

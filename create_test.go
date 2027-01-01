@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -77,11 +78,46 @@ func sampleTree() fstest.MapFS {
 	return m
 }
 
+func xattrsOf(list ...string) map[string][]byte {
+	m := map[string][]byte{}
+	for i := 0; i < len(list); i += 2 {
+		m[list[i]] = []byte(list[i+1])
+	}
+	return m
+}
+
+// sampleACL is u::rw-,u:1000:rwx,u:70000:r--,g::r--,g:5:---,m::rwx,o::---, as getxattr has it.
+const sampleACL = "\x02\x00\x00\x00" +
+	"\x01\x00\x06\x00\xFF\xFF\xFF\xFF" +
+	"\x02\x00\x07\x00\xE8\x03\x00\x00" +
+	"\x02\x00\x04\x00\x70\x11\x01\x00" +
+	"\x04\x00\x04\x00\xFF\xFF\xFF\xFF" +
+	"\x08\x00\x00\x00\x05\x00\x00\x00" +
+	"\x10\x00\x07\x00\xFF\xFF\xFF\xFF" +
+	"\x20\x00\x00\x00\xFF\xFF\xFF\xFF"
+
 // sampleAttributes are of sampleTree what it cannot say.
 func sampleAttributes(p string, a *Attributes) error {
 	switch p {
+	case ".":
+		a.Xattrs = xattrsOf("security.selinux", "u:object_r:root:s0\x00")
 	case "exact":
 		a.UID, a.GID = 1000, 100
+		// All in the inode, to its last byte.
+		a.Xattrs = xattrsOf("security.capability", "\x01\x00\x00\x02\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", "user.a", "", "user.b", "")
+	case "empty":
+		// Some in the inode and some not, and those not in the order of their names.
+		a.Xattrs = xattrsOf("user.zz", strings.Repeat("z", 90), "user.long", strings.Repeat("l", 101), "user.é", strings.Repeat("e", 102),
+			"trusted.t", strings.Repeat("t", 103), "security.selinux", "u:object_r:empty:s0\x00", "user.yy", strings.Repeat("y", 91))
+	case "large.bin":
+		a.Xattrs = xattrsOf("user.most", strings.Repeat("m", 960))
+	case "secret":
+		a.UID = 7
+		a.Xattrs = xattrsOf("system.posix_acl_access", sampleACL)
+	case "dir":
+		a.Xattrs = xattrsOf("system.posix_acl_default", sampleACL, "system.posix_acl_access", sampleACL)
+	case "link", "link of 60", "pipe":
+		a.Xattrs = xattrsOf("security.selinux", strings.Repeat("s", 200))
 	case "over":
 		a.UID, a.GID = 70000, 1<<32-2
 	case "null":
@@ -145,6 +181,13 @@ func TestCreate(t *testing.T) {
 			want, _ := tt.files.(fstest.MapFS)
 			seen := map[string]bool{".": true, "lost+found": true}
 			inodes := map[string]uint32{}
+			if tt.files != nil {
+				root, err := v.Lookup(".")
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkAttributes(t, root, ".")
+			}
 			if err := v.Walk(func(f *File) error {
 				checkExtents(t, d, f)
 				inodes[f.Path] = f.Inode
@@ -173,9 +216,14 @@ func TestCreate(t *testing.T) {
 				} else if w == want["large.bin"] {
 					links = 3
 				}
-				if got := int(le.Uint16(d[f.off+0x1A:])); got != links {
-					t.Errorf("%s has %d links, not %d", f.Path, got, links)
+				if int(f.Links) != links {
+					t.Errorf("%s has %d links, not %d", f.Path, f.Links, links)
 				}
+				is := f.Path
+				if w == want["large.bin"] {
+					is = "large.bin"
+				}
+				checkAttributes(t, f, is)
 				if x, err := f.Extents(); err == nil && f.Size%v.BlockSize() != 0 && !f.Inline && len(x) > 0 {
 					end, rest := x[len(x)-1].Off+x[len(x)-1].Len, v.BlockSize()-f.Size%v.BlockSize()
 					if !bytes.Equal(d[end:end+rest], make([]byte, rest)) {
@@ -230,6 +278,21 @@ func TestCreate(t *testing.T) {
 	}
 }
 
+// checkAttributes compares f with what sampleAttributes says of p.
+func checkAttributes(t *testing.T, f *File, p string) {
+	t.Helper()
+	var a Attributes
+	if err := sampleAttributes(p, &a); err != nil {
+		t.Fatal(err)
+	}
+	if f.UID != a.UID || f.GID != a.GID || f.Major != a.Major || f.Minor != a.Minor {
+		t.Errorf("%s is of %d:%d, device %d:%d", f.Path, f.UID, f.GID, f.Major, f.Minor)
+	}
+	if got, err := f.Xattrs(); err != nil || !maps.EqualFunc(got, a.Xattrs, bytes.Equal) {
+		t.Errorf("%s has xattrs %q, %v", f.Path, got, err)
+	}
+}
+
 // liar is a file that is not as long as it says.
 type liar struct {
 	fstest.MapFS
@@ -255,6 +318,21 @@ func TestCreateRefuses(t *testing.T) {
 			}
 		})
 	}
+	xattrs := func(list ...string) Options {
+		return with(func(p string, a *Attributes) {
+			if p == "f" {
+				a.Xattrs = xattrsOf(list...)
+			}
+		})
+	}
+	acl := func(entries string) Options { return xattrs("system.posix_acl_access", "\x02\x00\x00\x00"+entries) }
+	const (
+		owner = "\x01\x00\x06\x00\xFF\xFF\xFF\xFF"
+		named = "\x02\x00\x06\x00\x05\x00\x00\x00"
+		group = "\x04\x00\x06\x00\xFF\xFF\xFF\xFF"
+		mask  = "\x10\x00\x06\x00\xFF\xFF\xFF\xFF"
+		other = "\x20\x00\x06\x00\xFF\xFF\xFF\xFF"
+	)
 	device := fstest.MapFS{"f": {Mode: fs.ModeDevice}}
 	plain := Options{UUID: uuid}
 	for _, tt := range []struct {
@@ -293,6 +371,27 @@ func TestCreateRefuses(t *testing.T) {
 		{"a link to itself", 1 << 20, one, links("f", "f"), "f is to be a hard link to f"},
 		{"a link to a directory", 1 << 20, one, links("f", "d"), "f is to be a hard link to d"},
 		{"a directory as a link", 1 << 20, one, links("d", "f"), "d: a directory cannot be"},
+		{"an xattr of no kind", 1 << 20, one, xattrs("selinux", "x"), `f: an extended attribute cannot be named "selinux"`},
+		{"an xattr of a kind alone", 1 << 20, one, xattrs("user.", "x"), `cannot be named "user."`},
+		{"an xattr of a kind in capitals", 1 << 20, one, xattrs("User.a", "x"), `cannot be named "User.a"`},
+		{"an xattr of inline data", 1 << 20, one, xattrs("system.data", "x"), `cannot be named "system.data"`},
+		{"an xattr past an ACL's name", 1 << 20, one, xattrs("system.posix_acl_access2", sampleACL), `cannot be named "system.posix_acl_access2"`},
+		{"an xattr named with a NUL", 1 << 20, one, xattrs("user.a\x00", "x"), `cannot be named "user.a\x00"`},
+		{"an xattr's name too long", 1 << 20, one, xattrs("user."+strings.Repeat("n", 251), "x"), `cannot be named "user.nnn`},
+		{"an xattr too long", 1 << 20, one, xattrs("user.a", strings.Repeat("x", 4041)), "are more than a block holds"},
+		{"xattrs too many", 1 << 20, one, xattrs("user.a", strings.Repeat("x", 2000), "user.b", strings.Repeat("x", 2021)), "are more than a block holds"},
+		{"no room for xattrs", 1 << 20, fstest.MapFS{"f": mapFile(247<<12, 0)}, xattrs("user.a", strings.Repeat("x", 100)), "the files do not fit: f needs"},
+		{"an ACL of nothing", 1 << 20, one, xattrs("system.posix_acl_access", ""), "f: system.posix_acl_access: not an ACL"},
+		{"an ACL as stored", 1 << 20, one, xattrs("system.posix_acl_default", "\x01\x00\x00\x00"+owner+group+other), "system.posix_acl_default: not an ACL"},
+		{"an ACL cut short", 1 << 20, one, acl(owner + group + other[:4]), "not an ACL"},
+		{"an ACL of no entries", 1 << 20, one, acl(""), "lacks an entry"},
+		{"an ACL without others", 1 << 20, one, acl(owner + group), "lacks an entry"},
+		{"an ACL without a mask", 1 << 20, one, acl(owner + named + group + other), "lacks an entry"},
+		{"an ACL out of order", 1 << 20, one, acl(owner + group + named + mask + other), "out of order"},
+		{"an ACL of two owners", 1 << 20, one, acl(owner + owner + group + other), "out of order"},
+		{"an ACL of nobody", 1 << 20, one, acl(owner + "\x02\x00\x06\x00\xFF\xFF\xFF\xFF" + group + mask + other), "has no ID"},
+		{"an ACL of other permissions", 1 << 20, one, acl("\x01\x00\x08\x00\xFF\xFF\xFF\xFF" + group + other), "permissions 010"},
+		{"an ACL of another tag", 1 << 20, one, acl(owner + group + other + "\x40\x00\x06\x00\xFF\xFF\xFF\xFF"), "of tag 0x40"},
 		{"lost+found a file", 1 << 20, fstest.MapFS{"lost+found": mapFile(1, 0)}, plain, "lost+found is not a directory"},
 		{"attributes' error", 1 << 20, one, Options{UUID: uuid, Attributes: func(string, *Attributes) error { return io.ErrNoProgress }}, io.ErrNoProgress.Error()},
 	} {
@@ -487,6 +586,63 @@ func TestFree(t *testing.T) {
 	sb, desc := d[1024:], d[4096:]
 	if le.Uint32(sb[0x0C:]) != 243 || le.Uint16(desc[0x0C:]) != 243 || le.Uint32(sb[0x10:]) != 53 || le.Uint16(desc[0x0E:]) != 53 || le.Uint16(desc[0x10:]) != 2 {
 		t.Errorf("superblock %x, descriptor %x", sb[:0x14], desc[:0x20])
+	}
+}
+
+// TestStoredXattrs is of what an inode has just room for, what it has not, and the order of a block.
+func TestStoredXattrs(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		xattrs           map[string][]byte
+		sectors          uint32
+		inInode, inBlock string // entries, and the value at the end
+	}{
+		{"full inode", xattrsOf("user.a", strings.Repeat("a", 68)), 8,
+			"\x01\x01\x18\x00\x00\x00\x00\x00\x44\x00\x00\x00", ""},
+		{"over by one", xattrsOf("user.a", strings.Repeat("a", 69)), 16,
+			"", "\x01\x01\xB8\x0F\x00\x00\x00\x00\x45\x00\x00\x00"},
+		// By index, then length, then name.
+		{"order", xattrsOf("security.a", strings.Repeat("1", 100), "user.bb", strings.Repeat("2", 100), "user.c", strings.Repeat("3", 100), "trusted.z", strings.Repeat("4", 100)), 16,
+			"", "\x01\x01\x9C\x0F\x00\x00\x00\x00\x64\x00\x00\x00????c\x00\x00\x00" +
+				"\x02\x01\x38\x0F\x00\x00\x00\x00\x64\x00\x00\x00????bb\x00\x00" +
+				"\x01\x04\xD4\x0E\x00\x00\x00\x00\x64\x00\x00\x00????z\x00\x00\x00" +
+				"\x01\x06\x70\x0E\x00\x00\x00\x00\x64\x00\x00\x00????a\x00\x00\x00"},
+	} {
+		d := make5A(1 << 20)
+		o := Options{UUID: uuid, Attributes: func(p string, a *Attributes) error {
+			if p == "f" {
+				a.Xattrs = tt.xattrs
+			}
+			return nil
+		}}
+		if err := Create(d, 1<<20, fstest.MapFS{"f": mapFile(1, 0)}, o); err != nil {
+			t.Fatal(err)
+		}
+		v, err := Open(bytes.NewReader(d), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := v.Lookup("f")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := le.Uint32(d[f.off+0x1C:]); got != tt.sectors || (f.xattrBlock != 0) != (tt.inBlock != "") {
+			t.Errorf("%s: %d sectors, xattrs in block %d", tt.name, got, f.xattrBlock)
+			continue
+		}
+		at, want := f.off+164, tt.inInode
+		if want == "" {
+			at, want = int64(f.xattrBlock)<<12+32, tt.inBlock
+		}
+		got := bytes.Clone(d[at:][:len(want)])
+		for i := range got { // the hashes, which e2fsck checks
+			if want[i] == '?' {
+				got[i] = '?'
+			}
+		}
+		if string(got) != want {
+			t.Errorf("%s: got  %q\nwant %q", tt.name, got, want)
+		}
 	}
 }
 

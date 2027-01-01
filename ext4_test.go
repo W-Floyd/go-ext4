@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -977,6 +978,127 @@ func TestInline(t *testing.T) {
 	}
 }
 
+// xattrImage gives "f" an xattr in its inode, one that is an inode, 13, and three in block 10.
+func xattrImage(im *image) {
+	b := im.inode(fileInode)
+	put32(b, 0x68, 10)
+	put32(b, 160, xattrMagic)
+	copy(b[164:], "\x01\x01\x58\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00a\x00\x00\x00"+
+		"\x01\x04\x00\x00\x0D\x00\x00\x00\xDC\x05\x00\x00\x00\x00\x00\x00b\x00\x00\x00")
+	copy(b[164+0x58:], "one")
+	im.setInode(13, modeRegular|0o600, 1500, flagExtents|flagEAInode, extents(0, leaf(0, 2, 11)))
+	im.fill(11, 'x')
+	im.fill(12, 'x')
+	x := im.block(10)
+	put32(x, 0, xattrMagic)
+	put32(x, 4, 1)
+	put32(x, 8, 1)
+	copy(x[32:], "\x00\x02\xE0\x03\x00\x00\x00\x00\x18\x00\x00\x00\x00\x00\x00\x00"+
+		"\x07\x06\xF8\x03\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00selinux\x00"+
+		"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00c\x00\x00\x00")
+	copy(x[0x3E0:], "\x01\x00\x00\x00\x01\x00\x06\x00\x02\x00\x07\x00\xE8\x03\x00\x00\x04\x00\x04\x00\x20\x00\x00\x00label\x00\x00\x00")
+}
+
+func TestXattrs(t *testing.T) {
+	const (
+		first = 164 // in the inode
+		block = 32  // in the block
+		acl   = 0x3E0
+	)
+	want := map[string]string{
+		"user.a": "one", "trusted.b": strings.Repeat("x", 1500), "user.c": "", "security.selinux": "label\x00\x00\x00",
+		"system.posix_acl_access": "\x02\x00\x00\x00\x01\x00\x06\x00\xFF\xFF\xFF\xFF\x02\x00\x07\x00\xE8\x03\x00\x00" +
+			"\x04\x00\x04\x00\xFF\xFF\xFF\xFF\x20\x00\x00\x00\xFF\xFF\xFF\xFF",
+	}
+	without := func(names ...string) map[string]string {
+		m := maps.Clone(want)
+		for _, n := range names {
+			delete(m, n)
+		}
+		return m
+	}
+	for _, tt := range []struct {
+		name   string
+		modify func(im *image, inode, x []byte)
+		want   map[string]string
+		err    error
+		text   string
+	}{
+		{"as made", func(im *image, inode, x []byte) {}, want, nil, ""},
+		{"none in the inode", func(im *image, inode, x []byte) { put32(inode, 160, 0) }, without("user.a", "trusted.b"), nil, ""},
+		{"none in a block", func(im *image, inode, x []byte) { put32(inode, 0x68, 0) },
+			map[string]string{"user.a": "one", "trusted.b": want["trusted.b"]}, nil, ""},
+		{"inline data is not one", func(im *image, inode, x []byte) {
+			copy(inode[first:], "\x04\x07")
+			copy(inode[first+16:], "data"+"\x00\x00\x00\x00")
+		},
+			without("user.a", "trusted.b"), nil, ""},
+		{"the block's high half without 64bit", func(im *image, inode, x []byte) { put16(inode, 0x76, 1) }, want, nil, ""},
+		{"the block's high half", func(im *image, inode, x []byte) {
+			put16(im.sb(), 0xFE, 64)
+			put32(im.sb(), 0x60, le.Uint32(im.sb()[0x60:])|incompat64bit)
+			put16(inode, 0x76, 1)
+		}, nil, ErrCorrupt, "block 4294967306 is outside"},
+
+		{"a block outside", func(im *image, inode, x []byte) { put32(inode, 0x68, 16) }, nil, ErrCorrupt, "block 16 is outside"},
+		{"a block past the image", func(im *image, inode, x []byte) { put32(inode, 160, 0); im.b = im.b[:10*1024] }, nil, ErrTruncated, "block 10"},
+		{"a block of something else", func(im *image, inode, x []byte) { x[0] = 1 }, nil, ErrCorrupt, "block 10 is not of xattrs"},
+		{"more blocks than one", func(im *image, inode, x []byte) { x[8] = 2 }, nil, ErrCorrupt, "block 10 is not of xattrs"},
+		{"entries past the block", func(im *image, inode, x []byte) {
+			for i := block; i < len(x); i++ {
+				x[i] = 1
+			}
+		}, nil, ErrCorrupt, "xattr runs past its block"},
+		{"entries to the block's end", func(im *image, inode, x []byte) {
+			clear(x[block:])
+			for i := block; i < len(x); i += 16 {
+				x[i+1] = 2
+			}
+		}, nil, ErrCorrupt, "xattrs in its block are not terminated"},
+		{"a value past the block", func(im *image, inode, x []byte) { put16(x, block+16+2, 0x3F9) }, nil, ErrCorrupt, `"security.selinux": ext4: corrupt filesystem: xattr of 8 bytes at 1017`},
+		{"a value over the entries", func(im *image, inode, x []byte) { put16(x, block+16+2, 92) }, nil, ErrCorrupt, "xattr of 8 bytes at 92"},
+		{"a value of 4 GiB", func(im *image, inode, x []byte) { put32(x, block+16+8, math.MaxUint32) }, nil, ErrCorrupt, "xattr of 4294967295 bytes"},
+		{"one there twice", func(im *image, inode, x []byte) { x[block+40+16] = 'a' }, nil, ErrCorrupt, `two xattrs "user.a"`},
+		{"an unknown index", func(im *image, inode, x []byte) { x[block+17] = 9 }, nil, ErrUnsupported, `xattr "selinux" of index 9`},
+
+		{"no ea_inode", func(im *image, inode, x []byte) { put32(im.sb(), 0x60, defaultIncompat) }, nil, ErrCorrupt, "without the ea_inode feature"},
+		{"a value in no inode", func(im *image, inode, x []byte) { put32(inode, first+20+4, 17) }, nil, ErrCorrupt, "no inode 17"},
+		{"a value in a file", func(im *image, inode, x []byte) { put32(im.inode(13), 0x20, flagExtents) }, nil, ErrCorrupt, "value of 1500 bytes in inode 13"},
+		{"a value of another size", func(im *image, inode, x []byte) { put32(inode, first+20+8, 1501) }, nil, ErrCorrupt, "value of 1501 bytes in inode 13"},
+		{"a value too large", func(im *image, inode, x []byte) { put32(inode, first+20+8, 65537); put32(im.inode(13), 4, 65537) }, nil, ErrCorrupt, "value of 65537 bytes"},
+
+		{"an ACL of another version", func(im *image, inode, x []byte) { x[acl] = 2 }, nil, ErrCorrupt, "not an ACL"},
+		{"an ACL of no bytes", func(im *image, inode, x []byte) { put32(x, block+8, 0) }, nil, ErrCorrupt, "not an ACL"},
+		{"an ACL of another tag", func(im *image, inode, x []byte) { x[acl+4] = 3 }, nil, ErrCorrupt, "of tag 0x3"},
+		{"an ACL ending in an entry", func(im *image, inode, x []byte) { put32(x, block+8, 22) }, nil, ErrCorrupt, "part of an ACL"},
+		{"an ACL ending before an ID", func(im *image, inode, x []byte) { put32(x, block+8, 12) }, nil, ErrCorrupt, "part of an ACL"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			im := newImage(1024, 16, 256, defaultIncompat|incompatEAInode)
+			xattrImage(im)
+			tt.modify(im, im.inode(fileInode), im.block(10))
+			fs, err := im.open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := fs.Lookup("f")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := f.Xattrs()
+			if tt.err != nil {
+				if !errors.Is(err, tt.err) || !strings.Contains(err.Error(), tt.text) || got != nil {
+					t.Fatalf("got %q, %v, want %v %q", got, err, tt.err, tt.text)
+				}
+				return
+			}
+			if err != nil || !maps.EqualFunc(got, tt.want, func(a []byte, b string) bool { return string(a) == b }) {
+				t.Fatalf("got %q, %v", got, err)
+			}
+		})
+	}
+}
+
 // Reads that start and end anywhere in a file of two extents around a hole.
 func TestReadAt(t *testing.T) {
 	im := newImage(1024, 64, 256, defaultIncompat)
@@ -1095,6 +1217,11 @@ func FuzzImage(f *testing.F) {
 			im.setInode(13, modeSymlink|0o777, 4, 0, []byte("here"))
 			return im
 		},
+		func() *image {
+			im := newImage(1024, 16, 256, defaultIncompat|incompatEAInode)
+			xattrImage(im)
+			return im
+		},
 	} {
 		f.Add(build().b)
 	}
@@ -1106,7 +1233,8 @@ func FuzzImage(f *testing.F) {
 		if err != nil {
 			return
 		}
-		seen := map[string]bool{}
+		seen := map[string]uint32{}
+		twice := map[string]bool{} // of which Lookup finds the first
 		fs.Walk(func(e *File) error {
 			if e.Path == "" || e.Name == "" || strings.HasPrefix(e.Path, "/") || e.Name == "." || e.Name == ".." || strings.Contains(e.Name, "/") {
 				t.Fatalf("path %q, name %q", e.Path, e.Name)
@@ -1114,6 +1242,7 @@ func FuzzImage(f *testing.F) {
 			if _, err := e.Extents(); err == nil {
 				checkExtents(t, b, e)
 			}
+			e.Xattrs()
 			if e.FileMode()&iofs.ModeSymlink != 0 {
 				e.Target()
 			}
@@ -1125,14 +1254,24 @@ func FuzzImage(f *testing.F) {
 					}
 				}
 			}
-			if !seen[e.Path] && len(seen) < 100 {
-				seen[e.Path] = true
-				if l, err := fs.Lookup(e.Path); err != nil || l.Inode != e.Inode {
-					t.Fatalf("lookup of %q: %v", e.Path, err)
-				}
+			if _, ok := seen[e.Path]; ok || twice[strings.TrimSuffix(e.Path, "/"+e.Name)] {
+				twice[e.Path] = true
 			}
+			seen[e.Path] = e.Inode
 			return nil
 		})
+		looked := 0
+		for p, inode := range seen {
+			if twice[p] {
+				continue
+			}
+			if l, err := fs.Lookup(p); err != nil || l.Inode != inode {
+				t.Fatalf("lookup of %q: %v", p, err)
+			}
+			if looked++; looked == 100 {
+				break
+			}
+		}
 	})
 }
 
