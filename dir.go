@@ -16,6 +16,9 @@ const (
 	maxPath = 1 << 16
 )
 
+// entryFormats are the format bits of a mode by a directory entry's file type.
+var entryFormats = [...]uint16{0, modeRegular, modeDir, modeCharDev, modeBlockDev, modeFIFO, modeSocket, modeSymlink}
+
 // Walk calls fn for every entry of every directory but the root itself, "." and
 // "..", and stops at fn's first error. The order is that of the directories on
 // disk, breadth-first: a directory's entries come together, and what is in its
@@ -65,7 +68,7 @@ func (fs *FS) Walk(fn func(*File) error) error {
 		}
 
 		var fnErr error
-		err := d.file.entries(func(name string, inode uint32) error {
+		err := d.file.entries(func(name string, inode uint32, _ uint16) error {
 			f, err := inodes.read(inode)
 			if err != nil {
 				return fmt.Errorf("entry %q: %w", name, err)
@@ -128,7 +131,7 @@ func (f *File) child(inodes *inodeReader, name string) (File, error) {
 		return File{}, fs.ErrNotExist
 	}
 	var inode uint32
-	err := f.entries(func(n string, i uint32) error {
+	err := f.entries(func(n string, i uint32, _ uint16) error {
 		if n != name {
 			return nil
 		}
@@ -146,7 +149,9 @@ func (f *File) child(inodes *inodeReader, name string) (File, error) {
 	return File{}, err
 }
 
-// ReadDir lists a directory, in its order on disk, without "." and "..".
+// ReadDir lists a directory, in its order on disk, without "." and "..". An entry
+// whose inode is past the end of the image, or corrupt, is listed with its Err
+// set. An error of the image's reader fails the whole of it.
 func (f *File) ReadDir() ([]*File, error) {
 	if !f.IsDir {
 		return nil, fmt.Errorf("ext4: %q is not a directory", f.Path)
@@ -157,9 +162,11 @@ func (f *File) ReadDir() ([]*File, error) {
 	}
 	inodes := inodeReader{fs: f.fs}
 	var out []*File
-	err := f.entries(func(name string, inode uint32) error {
+	err := f.entries(func(name string, inode uint32, format uint16) error {
 		c, err := inodes.read(inode)
-		if err != nil {
+		if errors.Is(err, ErrTruncated) || errors.Is(err, ErrCorrupt) {
+			c = File{Inode: inode, Mode: format, IsDir: format == modeDir, Err: err, fs: f.fs}
+		} else if err != nil {
 			return fmt.Errorf("entry %q: %w", name, err)
 		}
 		c.Name, c.Path = name, prefix+name
@@ -172,8 +179,9 @@ func (f *File) ReadDir() ([]*File, error) {
 	return out, nil
 }
 
-// entries calls fn for each entry but "." and "..".
-func (f *File) entries(fn func(name string, inode uint32) error) error {
+// entries calls fn for each entry but "." and "..", with the format bits of its
+// mode if the directory has them, or 0.
+func (f *File) entries(fn func(name string, inode uint32, format uint16) error) error {
 	if f.Inline {
 		value, _, err := f.inlineXattr()
 		if err != nil {
@@ -220,7 +228,7 @@ func (f *File) entries(fn func(name string, inode uint32) error) error {
 // deleted entry, the checksum at a block's end, or an index block of a hash-tree
 // directory, whose one record spans the block. Skipping them reads such a
 // directory as a linear one.
-func (fs *FS) parseEntries(b []byte, fn func(name string, inode uint32) error) error {
+func (fs *FS) parseEntries(b []byte, fn func(name string, inode uint32, format uint16) error) error {
 	le := binary.LittleEndian
 	for len(b) > 0 {
 		if len(b) < dirEntryMinSize {
@@ -238,6 +246,10 @@ func (fs *FS) parseEntries(b []byte, fn func(name string, inode uint32) error) e
 		if inode != 0 && !fs.incompat(incompatFiletype) && b[7] != 0 {
 			return corrupt("directory entry name of %d bytes", nameLen|int(b[7])<<8)
 		}
+		var format uint16
+		if kind := int(b[7]); kind < len(entryFormats) {
+			format = entryFormats[kind]
+		}
 		b = b[n:]
 		if inode == 0 || name == "." || name == ".." {
 			continue
@@ -245,7 +257,7 @@ func (fs *FS) parseEntries(b []byte, fn func(name string, inode uint32) error) e
 		if name == "" || strings.ContainsAny(name, "/\x00") {
 			return corrupt("directory entry named %q", name)
 		}
-		if err := fn(name, inode); err != nil {
+		if err := fn(name, inode, format); err != nil {
 			return err
 		}
 	}

@@ -27,7 +27,7 @@ An `FS` is safe for concurrent use if its reader is. See the package documentati
 
 - **Extents** are byte runs in file order, with adjacent ones merged. A block that is allocated but unwritten counts as a hole, because the image can hold anything there. For a `File` that is `Inline` (inline data, or a short symlink), they point into the inode table and are not aligned to blocks.
 - **Files may share blocks** (deduplicated images do), and this is not reported.
-- **Images are untrusted.** Whatever is inconsistent is an error wrapping `ErrCorrupt`; what lies past the end of a truncated image is `ErrTruncated` once it is needed. A small image can still declare a sparse file of terabytes.
+- **Images are untrusted.** Whatever is inconsistent is an error wrapping `ErrCorrupt`; what lies past the end of a truncated image is `ErrTruncated` once it is needed. `ReadDir` still lists an entry whose inode is either, with its `Err` set; `Walk` and `Lookup` fail. A small image can still declare a sparse file of terabytes.
 - **Supported:** extents and block maps, 1 KiB to 64 KiB blocks, `64bit`, `flex_bg`, `meta_bg`, `bigalloc`, `inline_data`, `large_dir`, `casefold`, hash-tree directories, and filesystems without `filetype`. A filesystem with an incompatible feature that is not supported (such as `encrypt` or `compression`) is refused with `ErrUnsupported`, naming the feature.
 - **The journal is not replayed.** `FS.NeedsRecovery` says whether it might hold newer metadata.
 - **Checksums are not verified.**

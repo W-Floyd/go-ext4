@@ -48,6 +48,11 @@ type File struct {
 	// Extents then points into the inode table.
 	Inline bool
 
+	// Err is why the inode could not be read, and only ReadDir gives a File with one.
+	// Besides the names and Inode, it has only the type, in Mode and IsDir, and that
+	// only if the directory says it. Its methods that read the image return Err.
+	Err error
+
 	// Created is zero if the inode has no room for it. The others are whole seconds
 	// if it has none for more.
 	Created, Modified, Accessed, Changed time.Time

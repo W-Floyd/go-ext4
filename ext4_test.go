@@ -755,6 +755,97 @@ func TestLookup(t *testing.T) {
 	}
 }
 
+type failAt struct {
+	io.ReaderAt
+	from, to int64
+}
+
+var errRead = errors.New("read failed")
+
+func (r failAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < r.to && off+int64(len(p)) > r.from {
+		return 0, errRead
+	}
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+// TestUnreadableInode lists a directory of "f", "d" and "l", the inode of "d" being
+// unreadable. The inode table is at the image's end, and 13 to 16 in its last block.
+func TestUnreadableInode(t *testing.T) {
+	const d = 13
+	for _, tt := range []struct {
+		name     string
+		incompat uint32
+		kind     byte // of the entry
+		edit     func(im *image)
+		fail     bool // the reader, at d's inode
+		mode     uint16
+		want     error
+		whole    bool // the listing fails
+	}{
+		{"past the image", defaultIncompat, 2, func(im *image) { im.b = im.b[:len(im.b)-1024] }, false, modeDir, ErrTruncated, false},
+		{"a file past the image", defaultIncompat, 1, func(im *image) { im.b = im.b[:len(im.b)-1024] }, false, modeRegular, ErrTruncated, false},
+		{"past the image, of a type not known", defaultIncompat, 99, func(im *image) { im.b = im.b[:len(im.b)-1024] }, false, 0, ErrTruncated, false},
+		{"past the image, of a type not said", incompatExtents, 0, func(im *image) { im.b = im.b[:len(im.b)-1024] }, false, 0, ErrTruncated, false},
+		{"corrupt", defaultIncompat, 1, func(im *image) { im.setInode(d, modeRegular, 1<<43, 0, nil) }, false, modeRegular, ErrCorrupt, false},
+		{"no such inode", defaultIncompat, 1, func(im *image) { put32(im.block(im.root), 12+12+12, 999) }, false, modeRegular, ErrCorrupt, false},
+		{"the reader fails", defaultIncompat, 2, nil, true, 0, errRead, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			im := newImage(1024, 20, 256, tt.incompat)
+			im.moreInodes(16, 16)
+			im.setInode(fileInode, modeRegular|0o644, 0, flagExtents, extents(0))
+			im.setInode(d, modeDir|0o755, 0, flagExtents, extents(0))
+			e := dirent(d, "d")
+			copy(im.block(im.root), im.dir(subdir(rootInode, "."), subdir(rootInode, ".."), dirent(fileInode, "f"), e, dirent(fileInode, "l")))
+			im.block(im.root)[12+12+12+7] = tt.kind
+			if tt.edit != nil {
+				tt.edit(im)
+			}
+			var r io.ReaderAt = bytes.NewReader(im.b)
+			if tt.fail {
+				r = failAt{r, 19 << 10, 20 << 10}
+			}
+			fs, err := Open(r, int64(len(im.b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := fs.Lookup("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			list, err := root.ReadDir()
+			if tt.whole {
+				if !errors.Is(err, tt.want) {
+					t.Errorf("listed %v, %v", list, err)
+				}
+			} else if err != nil || len(list) != 3 {
+				t.Fatalf("listed %v, %v", list, err)
+			} else {
+				if list[0].Path != "f" || list[0].Err != nil || list[2].Path != "l" || list[2].Err != nil {
+					t.Errorf("the others are %+v and %+v", list[0], list[2])
+				}
+				c := list[1]
+				if c.Name != "d" || c.Path != "d" || !errors.Is(c.Err, tt.want) || c.Mode != tt.mode || c.IsDir != (tt.mode == modeDir) {
+					t.Errorf("got %+v", c)
+				}
+				_, xerr := c.Extents()
+				_, oerr := c.Open()
+				_, derr := c.ReadDir()
+				if !errors.Is(xerr, tt.want) || !errors.Is(oerr, tt.want) || derr == nil || c.IsDir && !errors.Is(derr, tt.want) {
+					t.Errorf("Extents %v, Open %v, ReadDir %v", xerr, oerr, derr)
+				}
+			}
+			if err := fs.Walk(func(*File) error { return nil }); !errors.Is(err, tt.want) {
+				t.Errorf("Walk: %v", err)
+			}
+			if _, err := fs.Lookup("d"); !errors.Is(err, tt.want) {
+				t.Errorf("Lookup: %v", err)
+			}
+		})
+	}
+}
+
 // Changes to the inodes of inline.ext4. In them, the xattr magic is at 160, the
 // first entry at 164, and i_block at 40.
 func TestInline(t *testing.T) {
@@ -1025,6 +1116,14 @@ func FuzzImage(f *testing.F) {
 			}
 			if e.FileMode()&iofs.ModeSymlink != 0 {
 				e.Target()
+			}
+			if e.IsDir {
+				list, _ := e.ReadDir()
+				for _, c := range list {
+					if _, err := c.Extents(); err == nil {
+						checkExtents(t, b, c)
+					}
+				}
 			}
 			if !seen[e.Path] && len(seen) < 100 {
 				seen[e.Path] = true

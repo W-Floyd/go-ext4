@@ -28,6 +28,9 @@ const (
 // Those of an Inline file are the bytes of its inode that hold it, so they are
 // not aligned to blocks: up to 60 in i_block, and the rest in an xattr.
 func (f *File) Extents() ([]Extent, error) {
+	if f.Err != nil {
+		return nil, f.Err
+	}
 	l := layout{f: f}
 	if err := l.fill(); err != nil {
 		return nil, fmt.Errorf("inode %d: %w", f.Inode, err)
