@@ -1,6 +1,6 @@
 # go-ext4
 
-Reads *ext2*, *ext3* and *ext4* images in Go, and says exactly which bytes of the image each file occupies. It needs no privileges, FUSE or kernel support, has no dependencies, and never writes.
+Reads *ext2*, *ext3* and *ext4* images in Go, and says exactly which bytes of the image each file occupies. It needs no privileges, FUSE or kernel support, and has no dependencies. It also makes new ext4 images, and never changes one.
 
 This is a fork of [dsoprea/go-ext4](https://github.com/dsoprea/go-ext4), with a different API.
 
@@ -23,6 +23,29 @@ files, err := dir.ReadDir()
 
 An `FS` is safe for concurrent use if its reader is. See the package documentation for the rest.
 
+### Making an image
+
+```go
+w, err := os.Create("root.img")
+err = ext4.Create(w, 2<<30, os.DirFS("root"), ext4.Options{
+	UUID:   uuid,
+	Time:   made,
+	Zeroed: true, // w is a new file
+	Attributes: func(path string, a *ext4.Attributes) error {
+		if strings.HasPrefix(path, "home/user") {
+			a.UID, a.GID = 1000, 1000
+		}
+		return nil
+	},
+})
+```
+
+- **The files** are any `fs.FS`. Modes, symlinks and times are kept. All are root's, and hard links and device numbers are not known, unless `Attributes` says.
+- **The same arguments make the same bytes.** Files are in the order of their names.
+- **The format** is ext4 with extents and metadata checksums. ext2 and ext3 are not made.
+- **Not written:** a journal, which `tune2fs -j` adds, and extended attributes, so no ACLs, capabilities or SELinux labels.
+- **Holes** in files are written as zeros.
+
 ## Notes
 
 - **Extents** are byte runs in file order, with adjacent ones merged. A block that is allocated but unwritten counts as a hole, because the image can hold anything there. For a `File` that is `Inline` (inline data, or a short symlink), they point into the inode table and are not aligned to blocks.
@@ -30,7 +53,7 @@ An `FS` is safe for concurrent use if its reader is. See the package documentati
 - **Images are untrusted.** Whatever is inconsistent is an error wrapping `ErrCorrupt`; what lies past the end of a truncated image is `ErrTruncated` once it is needed. `ReadDir` still lists an entry whose inode is either, with its `Err` set; `Walk` and `Lookup` fail. A small image can still declare a sparse file of terabytes.
 - **Supported:** extents and block maps, 1 KiB to 64 KiB blocks, `64bit`, `flex_bg`, `meta_bg`, `bigalloc`, `inline_data`, `large_dir`, `casefold`, hash-tree directories, and filesystems without `filetype`. A filesystem with an incompatible feature that is not supported (such as `encrypt` or `compression`) is refused with `ErrUnsupported`, naming the feature.
 - **The journal is not replayed.** `FS.NeedsRecovery` says whether it might hold newer metadata.
-- **Checksums are not verified.**
+- **Checksums are not verified** when reading.
 
 The `jbd2` package parses a journal from an `io.Reader` over its bytes. Nothing in `ext4` uses it.
 
@@ -39,4 +62,5 @@ The `jbd2` package parses a journal from an `io.Reader` over its bytes. Nothing 
 `scripts/` regenerates the images in `assets/` that are not original; it needs e2fsprogs.
 
     go test -race ./...
+    EXT4_EXTERNAL=1 go test -run External . # e2fsck and Linux on images made here, in Docker
     go test -run '^$' -fuzz FuzzImage -fuzztime 60s -fuzzminimizetime 10x .

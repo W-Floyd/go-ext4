@@ -1,0 +1,484 @@
+package ext4
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+var (
+	when = time.Date(2024, 2, 29, 23, 59, 59, 876543210, time.UTC)
+	uuid = [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+)
+
+func mapFile(n int, seed byte) *fstest.MapFile {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*7+i>>8) + seed
+	}
+	return &fstest.MapFile{Data: b, Mode: 0o644, ModTime: when}
+}
+
+// sampleTree has a file of each type that fits no more than one way, sizes about a block's, and a
+// directory of many blocks.
+func sampleTree() fstest.MapFS {
+	link := func(to string) *fstest.MapFile {
+		return &fstest.MapFile{Data: []byte(to), Mode: fs.ModeSymlink | 0o777, ModTime: when}
+	}
+	m := fstest.MapFS{
+		".":                                 {Mode: fs.ModeDir | 0o751, ModTime: when},
+		"empty":                             mapFile(0, 0),
+		"exact":                             mapFile(4096, 3),
+		"over":                              mapFile(4097, 4),
+		"large.bin":                         mapFile(20<<20+1, 5),
+		"Ünïcödé 😀":                         mapFile(10, 6),
+		strings.Repeat("n", 255):            mapFile(1, 7),
+		"a:b*c?\\d ":                        mapFile(1, 8),
+		"readme":                            mapFile(1, 9),
+		"README":                            mapFile(1, 10),
+		"setuid":                            {Data: []byte("x"), Mode: fs.ModeSetuid | fs.ModeSetgid | 0o755, ModTime: when},
+		"secret":                            {Data: []byte("x"), ModTime: when},
+		"old":                               {Data: []byte("x"), Mode: 0o644, ModTime: time.Date(1901, 12, 31, 1, 2, 3, 4, time.UTC)},
+		"far":                               {Data: []byte("x"), Mode: 0o644, ModTime: time.Date(2400, 1, 1, 0, 0, 0, 999999999, time.UTC)},
+		"link":                              link("dir/of nothing"),
+		"link of 59":                        link(strings.Repeat("x", 59)),
+		"link of 60":                        link(strings.Repeat("x", 60)),
+		"link of 1023":                      link(strings.Repeat("y", 1023)),
+		"pipe":                              {Mode: fs.ModeNamedPipe | 0o600, ModTime: when},
+		"socket":                            {Mode: fs.ModeSocket | 0o600, ModTime: when},
+		"null":                              {Mode: fs.ModeDevice | fs.ModeCharDevice | 0o666, ModTime: when},
+		"disk":                              {Mode: fs.ModeDevice | 0o660, ModTime: when},
+		"tmp":                               {Mode: fs.ModeDir | fs.ModeSticky | 0o777, ModTime: when},
+		"dir":                               {Mode: fs.ModeDir | 0o755, ModTime: when},
+		"dir/of nothing":                    {Mode: fs.ModeDir | 0o700, ModTime: when},
+		"dir/linked":                        mapFile(0, 0),
+		"linked":                            mapFile(0, 0),
+		strings.Repeat("deeper/", 30) + "f": mapFile(600, 11),
+	}
+	for i := range 1000 {
+		m[fmt.Sprintf("dir/one of many files %d", i)] = mapFile(i%700, byte(i))
+	}
+	for p, f := range m { // the directories above, which would have no time
+		for i := strings.LastIndexByte(p, '/'); i > 0; i = strings.LastIndexByte(p[:i], '/') {
+			if m[p[:i]] == nil {
+				m[p[:i]] = &fstest.MapFile{Mode: fs.ModeDir | 0o755, ModTime: f.ModTime}
+			}
+		}
+	}
+	return m
+}
+
+// sampleAttributes are of sampleTree what it cannot say.
+func sampleAttributes(p string, a *Attributes) error {
+	switch p {
+	case "exact":
+		a.UID, a.GID = 1000, 100
+	case "over":
+		a.UID, a.GID = 70000, 1<<32-2
+	case "null":
+		a.Major, a.Minor = 1, 3
+	case "disk":
+		a.Major, a.Minor = 259, 70000
+	case "linked", "dir/linked":
+		a.HardLink = "large.bin"
+	}
+	return nil
+}
+
+func sampleOptions() Options { return Options{UUID: uuid, Time: when, Attributes: sampleAttributes} }
+
+// dirty is a disk, none of it zero beforehand.
+type dirty []byte
+
+func (d dirty) WriteAt(b []byte, at int64) (int, error) {
+	if at < 0 || at+int64(len(b)) > int64(len(d)) {
+		return 0, fmt.Errorf("%d bytes at %d of %d", len(b), at, len(d))
+	}
+	return copy(d[at:], b), nil
+}
+
+func make5A(n int64) dirty { return bytes.Repeat([]byte{0x5A}, int(n)) }
+
+func TestCreate(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		size   int64
+		files  fs.FS
+		change func(*Options)
+		blocks int64
+	}{
+		{"one group", 64 << 20, sampleTree(), func(o *Options) {}, 16384},
+		{"blocks of 1024", 64 << 20, sampleTree(), func(o *Options) { o.BlockSize = 1024; o.Label = "sixteen of bytes" }, 65536},
+		{"blocks of 2048", 64 << 20, sampleTree(), func(o *Options) { o.BlockSize = 2048; o.Zeroed = true }, 32768},
+		{"many inodes", 64 << 20, sampleTree(), func(o *Options) { o.Inodes = 30000 }, 16384},
+		{"few inodes", 64 << 20, sampleTree(), func(o *Options) { o.Inodes = 1 }, 16384},
+		{"two groups", 200 << 20, sampleTree(), func(o *Options) {}, 51200},
+		{"a last group too small", 128<<20 + 64<<10, sampleTree(), func(o *Options) {}, 32768},
+		{"part of a block over", 64<<20 + 1000, sampleTree(), func(o *Options) {}, 16384},
+		{"empty", 1 << 20, nil, func(o *Options) {}, 256},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			o := sampleOptions()
+			tt.change(&o)
+			d := make5A(tt.size)
+			if err := Create(d, tt.size, tt.files, o); err != nil {
+				t.Fatal(err)
+			}
+			v, err := Open(bytes.NewReader(d), tt.size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.UUID() != uuid || v.Label() != o.Label || v.BlockCount() != tt.blocks || v.NeedsRecovery() {
+				t.Errorf("got UUID %x, label %q, %d blocks", v.UUID(), v.Label(), v.BlockCount())
+			}
+			want, _ := tt.files.(fstest.MapFS)
+			seen := map[string]bool{".": true, "lost+found": true}
+			inodes := map[string]uint32{}
+			if err := v.Walk(func(f *File) error {
+				checkExtents(t, d, f)
+				inodes[f.Path] = f.Inode
+				if f.Path == "lost+found" {
+					if f.Inode != 11 || f.Size != 16384 || f.FileMode() != fs.ModeDir|0o700 || !f.Modified.Equal(when) {
+						t.Errorf("lost+found is %+v", f)
+					}
+					return nil
+				}
+				w := want[f.Path]
+				if f.Path == "linked" || f.Path == "dir/linked" {
+					w = want["large.bin"]
+				}
+				if w == nil {
+					return fmt.Errorf("%s was not asked for", f.Path)
+				}
+				seen[f.Path] = true
+				links := 1
+				if f.IsDir {
+					links = 2
+					for p, w := range want {
+						if w.Mode.IsDir() && path.Dir(p) == f.Path {
+							links++
+						}
+					}
+				} else if w == want["large.bin"] {
+					links = 3
+				}
+				if got := int(le.Uint16(d[f.off+0x1A:])); got != links {
+					t.Errorf("%s has %d links, not %d", f.Path, got, links)
+				}
+				if x, err := f.Extents(); err == nil && f.Size%v.BlockSize() != 0 && !f.Inline && len(x) > 0 {
+					end, rest := x[len(x)-1].Off+x[len(x)-1].Len, v.BlockSize()-f.Size%v.BlockSize()
+					if !bytes.Equal(d[end:end+rest], make([]byte, rest)) {
+						t.Errorf("%s: what was there before is after its end", f.Path)
+					}
+				}
+				if f.FileMode() != w.Mode || f.Path != "far" && f.Path != "old" && (!f.Modified.Equal(w.ModTime) || !f.Created.Equal(w.ModTime) || !f.Accessed.Equal(w.ModTime) || !f.Changed.Equal(w.ModTime)) {
+					t.Errorf("%s is %v, %v", f.Path, f.FileMode(), f.Modified)
+				}
+				var got []byte
+				switch {
+				case w.Mode.IsRegular():
+					r, err := f.Open()
+					if err != nil {
+						return err
+					}
+					if got, err = io.ReadAll(r); err != nil {
+						return err
+					}
+				case w.Mode&fs.ModeSymlink != 0:
+					to, err := f.Target()
+					if err != nil {
+						return err
+					}
+					got = []byte(to)
+				}
+				if !bytes.Equal(got, w.Data) {
+					t.Errorf("%s: %d bytes are not as they were", f.Path, len(got))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for p := range want {
+				if !seen[p] {
+					t.Errorf("no %s", p)
+				}
+			}
+			if inodes["linked"] != inodes["large.bin"] || inodes["dir/linked"] != inodes["large.bin"] {
+				t.Error("files linked are not the same")
+			}
+			again := make(dirty, tt.size)
+			if err := Create(again, tt.size, tt.files, o); err != nil {
+				t.Fatal(err)
+			}
+			for i := range again { // what was never written
+				if d[i] != again[i] && (d[i] != 0x5A || again[i] != 0) {
+					t.Fatalf("made again, it differs at %d", i)
+				}
+			}
+		})
+	}
+}
+
+// liar is a file that is not as long as it says.
+type liar struct {
+	fstest.MapFS
+	is int
+}
+
+func (l liar) Open(p string) (fs.File, error) {
+	if p == "f" {
+		return fstest.MapFS{"f": mapFile(l.is, 0)}.Open(p)
+	}
+	return l.MapFS.Open(p)
+}
+
+func TestCreateRefuses(t *testing.T) {
+	one := fstest.MapFS{"f": mapFile(10, 0), "d/g": mapFile(1, 0)}
+	with := func(change func(p string, a *Attributes)) Options {
+		return Options{UUID: uuid, Attributes: func(p string, a *Attributes) error { change(p, a); return nil }}
+	}
+	links := func(from, to string) Options {
+		return with(func(p string, a *Attributes) {
+			if p == from {
+				a.HardLink = to
+			}
+		})
+	}
+	device := fstest.MapFS{"f": {Mode: fs.ModeDevice}}
+	plain := Options{UUID: uuid}
+	for _, tt := range []struct {
+		name  string
+		size  int64
+		files fs.FS
+		o     Options
+		err   string
+	}{
+		{"no room for a file", 1 << 20, fstest.MapFS{"f": mapFile(1<<20, 0)}, plain, "the files do not fit: f needs"},
+		{"no room for inodes", 1 << 20, nil, Options{UUID: uuid, Inodes: 5000}, "the files do not fit: 256 blocks are too few"},
+		{"far too many inodes", 1 << 20, nil, Options{UUID: uuid, Inodes: 1 << 20}, "the files do not fit: 1048576 inodes"},
+		{"too small", 4 << 10, nil, plain, "the files do not fit"},
+		{"less than a block", 100, nil, plain, "the files do not fit"},
+		{"nothing", 0, nil, plain, "a filesystem of 0 bytes"},
+		{"less than nothing", -4096, nil, plain, "a filesystem of -4096 bytes"},
+		{"too large", 1 << 45, nil, plain, "a filesystem of 35184372088832 bytes"},
+		{"no UUID", 1 << 20, nil, Options{}, "no UUID"},
+		{"odd blocks", 1 << 20, nil, Options{UUID: uuid, BlockSize: 3000}, "blocks of 3000"},
+		{"large blocks", 1 << 20, nil, Options{UUID: uuid, BlockSize: 8192}, "blocks of 8192"},
+		{"a long label", 1 << 20, nil, Options{UUID: uuid, Label: "seventeen of them"}, "longer than a label"},
+		{"inodes less than none", 1 << 20, nil, Options{UUID: uuid, Inodes: -1}, "-1 inodes"},
+		{"a name too long", 1 << 20, fstest.MapFS{strings.Repeat("é", 128): mapFile(0, 0)}, plain, "too long"},
+		{"a symlink to nothing", 1 << 20, fstest.MapFS{"f": {Mode: fs.ModeSymlink}}, plain, "a path of 0 bytes"},
+		{"a symlink too long", 1 << 20, fstest.MapFS{"f": {Mode: fs.ModeSymlink, Data: make([]byte, 4096)}}, plain, "a path of 4096 bytes"},
+		{"another type", 1 << 20, one, with(func(p string, a *Attributes) { a.Mode |= fs.ModeDir }), "d/g: its type cannot be changed"},
+		{"a type there is not", 1 << 20, fstest.MapFS{"f": {Mode: fs.ModeIrregular}}, plain, "a file of mode"},
+		{"a major number too large", 1 << 20, device, with(func(p string, a *Attributes) { a.Major = 4096 }), "numbers 4096, 0"},
+		{"a minor number too large", 1 << 20, device, with(func(p string, a *Attributes) { a.Minor = 1 << 20 }), "numbers 0, 1048576"},
+		{"a link to nothing there", 1 << 20, one, links("f", "x"), "f is to be a hard link to x"},
+		{"a link to itself", 1 << 20, one, links("f", "f"), "f is to be a hard link to f"},
+		{"a link to a directory", 1 << 20, one, links("f", "d"), "f is to be a hard link to d"},
+		{"a directory as a link", 1 << 20, one, links("d", "f"), "d: a directory cannot be"},
+		{"lost+found a file", 1 << 20, fstest.MapFS{"lost+found": mapFile(1, 0)}, plain, "lost+found is not a directory"},
+		{"attributes' error", 1 << 20, one, Options{UUID: uuid, Attributes: func(string, *Attributes) error { return io.ErrNoProgress }}, io.ErrNoProgress.Error()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := make5A(1 << 20)
+			err := Create(d, tt.size, tt.files, tt.o)
+			if err == nil || !strings.Contains(err.Error(), tt.err) {
+				t.Errorf("error %v, want %q", err, tt.err)
+			}
+			if errors.Is(err, ErrNoSpace) != strings.Contains(tt.err, "do not fit") {
+				t.Errorf("ErrNoSpace: %v", err)
+			}
+			if !bytes.Equal(d, make5A(1<<20)) {
+				t.Error("it was written to")
+			}
+		})
+	}
+	for is, want := range map[int]string{9: "it has 9 bytes, not 10", 11: "it has more than 10 bytes"} {
+		if err := Create(make5A(1<<20), 1<<20, liar{one, is}, plain); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error %v, want %q", err, want)
+		}
+	}
+}
+
+// TestCreateTimes has the ends of what an inode can hold, and what is past them.
+func TestCreateTimes(t *testing.T) {
+	for _, tt := range []struct{ is, want time.Time }{
+		{time.Date(1960, 1, 1, 0, 0, 0, 5, time.UTC), time.Date(1960, 1, 1, 0, 0, 0, 5, time.UTC)},
+		{time.Unix(1<<31, 7), time.Unix(1<<31, 7)},
+		{time.Unix(1<<32, 7), time.Unix(1<<32, 7)},
+		{time.Date(2446, 5, 10, 22, 38, 55, 999999999, time.UTC), time.Date(2446, 5, 10, 22, 38, 55, 999999999, time.UTC)},
+		{time.Date(2446, 5, 10, 22, 38, 56, 1, time.UTC), time.Date(2446, 5, 10, 22, 38, 55, 0, time.UTC)},
+		{time.Date(1901, 12, 13, 20, 45, 51, 1, time.UTC), time.Date(1901, 12, 13, 20, 45, 52, 0, time.UTC)},
+		{time.Time{}, when},
+	} {
+		d := make5A(1 << 20)
+		if err := Create(d, 1<<20, fstest.MapFS{"f": {ModTime: tt.is}}, Options{UUID: uuid, Time: when}); err != nil {
+			t.Fatal(err)
+		}
+		v, err := Open(bytes.NewReader(d), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f, err := v.Lookup("f"); err != nil || !f.Modified.Equal(tt.want) {
+			t.Errorf("%v is %v, %v", tt.is, f.Modified.UTC(), err)
+		}
+	}
+}
+
+// vast is a file of zeros, but for its last byte.
+type vast struct {
+	fstest.MapFS
+	size int64
+}
+
+type vastFile struct {
+	fs.File
+	left int64
+}
+
+type vastInfo struct {
+	fs.FileInfo
+	size int64
+}
+
+func (i vastInfo) Size() int64                { return i.size }
+func (i vastInfo) Info() (fs.FileInfo, error) { return i, nil }
+func (i vastInfo) Type() fs.FileMode          { return 0 }
+
+func (v vast) ReadDir(p string) ([]fs.DirEntry, error) {
+	l, err := v.MapFS.ReadDir(p)
+	if err != nil {
+		return nil, err
+	}
+	info, err := l[0].Info()
+	return []fs.DirEntry{vastInfo{info, v.size}}, err
+}
+
+func (v vast) Open(p string) (fs.File, error) {
+	f, err := v.MapFS.Open(p)
+	return &vastFile{f, v.size}, err
+}
+
+func (f *vastFile) Read(b []byte) (int, error) {
+	if f.left == 0 {
+		return 0, io.EOF
+	}
+	n := int(min(int64(len(b)), f.left))
+	clear(b[:n])
+	if f.left -= int64(n); f.left == 0 {
+		b[n-1] = 1
+	}
+	return n, nil
+}
+
+// sparse leaves zeros out of what is written to a disk of them.
+type sparse struct{ io.WriterAt }
+
+func (s sparse) WriteAt(b []byte, at int64) (int, error) {
+	for i := 0; i < len(b); i += 4096 {
+		part := b[i:min(i+4096, len(b))]
+		if bytes.Count(part, []byte{0}) < len(part) {
+			if _, err := s.WriterAt.WriteAt(part, at+int64(i)); err != nil {
+				return i, err
+			}
+		}
+	}
+	return len(b), nil
+}
+
+const vastSize = 3<<30 + 1
+
+func vastTree() fs.FS { return vast{fstest.MapFS{"vast": mapFile(0, 0)}, vastSize} }
+
+// TestCreateVast needs an extent tree of two levels below the inode.
+func TestCreateVast(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "disk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const size = 4 << 30
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := Create(sparse{f}, size, vastTree(), Options{UUID: uuid, BlockSize: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := Open(f, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := v.Lookup("vast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extents, err := got.Extents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if depth := le.Uint16(got.iblock[6:]); got.Size != vastSize || depth != 2 || len(extents) < 340 {
+		t.Errorf("%d bytes, %d extents, depth %d", got.Size, len(extents), depth)
+	}
+	raw := make([]byte, 4)
+	if _, err := f.ReadAt(raw, got.off+0x1C); err != nil || le.Uint32(raw) != 2*(3<<20+1+5+1) { // five leaves and an index
+		t.Errorf("%d sectors, %v", le.Uint32(raw), err)
+	}
+	b := make([]byte, 1)
+	r, err := got.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ReadAt(b, vastSize-1); err != nil || b[0] != 1 {
+		t.Errorf("the last byte is %d, %v", b[0], err)
+	}
+}
+
+func TestBitmap(t *testing.T) {
+	for _, tt := range []struct {
+		used, n int64
+		want    string
+	}{
+		{0, 32, "\x00\x00\x00\x00"},
+		{11, 32, "\xFF\x07\x00\x00"},
+		{3, 21, "\x07\x00\xE0\xFF"},
+		{21, 21, "\xFF\xFF\xFF\xFF"},
+		{0, 1, "\xFE\xFF\xFF\xFF"},
+	} {
+		if got := string(bitmap(4, tt.used, tt.n)); got != tt.want {
+			t.Errorf("%d of %d: %x", tt.used, tt.n, got)
+		}
+	}
+}
+
+// TestManyLinks is of a directory with more in it than are counted.
+func TestManyLinks(t *testing.T) {
+	for links, want := range map[int]uint16{64999: 64999, 65000: 1, 1 << 20: 1} {
+		raw := make([]byte, newInodeSize)
+		new(builder).inode(raw, &inode{mode: modeDir, links: links})
+		if got := le.Uint16(raw[0x1A:]); got != want {
+			t.Errorf("%d links are %d", links, got)
+		}
+	}
+}
+
+// TestFree is of a filesystem of 256 blocks: 4 before the inode table, its 4, and 5 of directories.
+func TestFree(t *testing.T) {
+	d := make5A(1 << 20)
+	if err := Create(d, 1<<20, nil, Options{UUID: uuid}); err != nil {
+		t.Fatal(err)
+	}
+	sb, desc := d[1024:], d[4096:]
+	if le.Uint32(sb[0x0C:]) != 243 || le.Uint16(desc[0x0C:]) != 243 || le.Uint32(sb[0x10:]) != 53 || le.Uint16(desc[0x0E:]) != 53 || le.Uint16(desc[0x10:]) != 2 {
+		t.Errorf("superblock %x, descriptor %x", sb[:0x14], desc[:0x20])
+	}
+}

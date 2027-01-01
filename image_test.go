@@ -2,14 +2,11 @@ package ext4
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 )
-
-var le = binary.LittleEndian
 
 const (
 	defaultIncompat = incompatFiletype | incompatExtents

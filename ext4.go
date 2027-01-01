@@ -1,6 +1,6 @@
 // Package ext4 reads ext2, ext3 and ext4 images, and says exactly which bytes of
-// the image each file occupies. It never writes, and never replays the journal:
-// see [FS.NeedsRecovery].
+// the image each file occupies. Only Create writes, and the journal is never
+// replayed: see [FS.NeedsRecovery].
 //
 // Images are untrusted: whatever is inconsistent is an error, never a panic, and
 // never a guess at an extent.
