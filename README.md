@@ -23,6 +23,19 @@ files, err := dir.ReadDir()
 
 An `FS` is safe for concurrent use if its reader is. See the package documentation for the rest.
 
+### Recovering an image
+
+An image of a filesystem that was not unmounted may have its newest metadata only in its journal:
+
+```go
+r, err := ext4.Recover(r, size) // r itself, if there is nothing to do
+fs, err := ext4.Open(r, size)
+```
+
+- **Nothing is written.** What `Recover` returns reads as the image does once replayed. Extents are of that, so read by them from it and not from the original. Copied out, it is a recovered image.
+- **Files deleted while open** are not freed, nor truncations ended, as Linux does next.
+- **Fast commits** (`fast_commit`, off by default) that are yet to be replayed are `ErrUnsupported`, as is a journal on another device.
+
 ### Making an image
 
 ```go
@@ -64,7 +77,7 @@ Owners, devices, hard links, holes and extended attributes are kept. `Attributes
 - **Images are untrusted.** Whatever is inconsistent is an error wrapping `ErrCorrupt`; what lies past the end of a truncated image is `ErrTruncated` once it is needed. `ReadDir` still lists an entry whose inode is either, with its `Err` set; `Walk` and `Lookup` fail. A small image can still declare a sparse file of terabytes.
 - **Supported:** extents and block maps, 1 KiB to 64 KiB blocks, `64bit`, `flex_bg`, `meta_bg`, `bigalloc`, `inline_data`, `large_dir`, `casefold`, hash-tree directories, and filesystems without `filetype`. A filesystem with an incompatible feature that is not supported (such as `encrypt` or `compression`) is refused with `ErrUnsupported`, naming the feature.
 - **Extended attributes** (`File.Xattrs`) are as Linux's `getxattr` has them, wherever they are stored: in the inode, a block, or inodes of their own (`ea_inode`).
-- **The journal is not replayed.** `FS.NeedsRecovery` says whether it might hold newer metadata.
+- **`Open` does not replay the journal.** `FS.NeedsRecovery` says whether it might hold newer metadata, and `Recover` is for that (above).
 - **Checksums are not verified** when reading.
 
 ## Development
@@ -73,4 +86,4 @@ Owners, devices, hard links, holes and extended attributes are kept. `Attributes
 
     go test -race ./...
     EXT4_EXTERNAL=1 go test -run External . # e2fsck and Linux on images made here, in Docker
-    go test -run '^$' -fuzz FuzzImage -fuzztime 60s -fuzzminimizetime 10x .
+    go test -run '^$' -fuzz FuzzImage -fuzztime 60s -fuzzminimizetime 10x . # and FuzzRecover

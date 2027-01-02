@@ -1,6 +1,6 @@
 // Package ext4 reads ext2, ext3 and ext4 images, and says exactly which bytes of
-// the image each file occupies. Only Create writes, and the journal is never
-// replayed: see [FS.NeedsRecovery].
+// the image each file occupies. Only Create writes. An image that was in use when
+// it was taken has to be given to [Recover] first: see [FS.NeedsRecovery].
 //
 // Images are untrusted: whatever is inconsistent is an error, never a panic, and
 // never a guess at an extent.
@@ -133,7 +133,8 @@ func (fs *FS) UUID() [16]byte { return fs.uuid }
 func (fs *FS) Features() Features { return fs.features }
 
 // NeedsRecovery reports whether the filesystem was not cleanly unmounted. Its
-// journal may then hold newer metadata than what this package reads.
+// journal may then hold newer metadata than what Open reads, which is what Recover
+// is for.
 func (fs *FS) NeedsRecovery() bool { return fs.incompat(incompatRecover) }
 
 func (fs *FS) incompat(bit uint32) bool { return fs.features.Incompat&bit != 0 }
